@@ -2,6 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"log"
 	"net/url"
@@ -132,38 +135,55 @@ func (a *app) commitCredential(ctx context.Context, s *flow, provider, account, 
 	}
 }
 
-// runSave runs a bounded credential save under the already-held adoption lock.
-func (a *app) runSave(fn func(context.Context)) {
+// commitWithAdopt acquires a.adopt only after upstream token exchange succeeded,
+// preventing unapproved requests from holding the global adoption lock.
+func (a *app) commitWithAdopt(ctx context.Context, s *flow, provider, account, email string, payload any) {
+	a.adopt.Lock()
+	defer a.adopt.Unlock()
+	a.commitCredential(ctx, s, provider, account, email, payload)
+}
+
+// save is used by direct callers/tests that already hold a.adopt.
+func (a *app) save(s *flow, code, verifier string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	defer a.adopt.Unlock()
-	fn(ctx)
+	t, ok := a.fetchCodexToken(ctx, s, code, verifier)
+	if !ok {
+		return
+	}
+	a.commitCredential(ctx, s, "codex", t.Account, t.Email, t)
 }
 
-func (a *app) save(s *flow, code, verifier string) {
-	a.runSave(func(ctx context.Context) { a.exchangeCodex(ctx, s, code, verifier) })
-}
-
-func (a *app) exchangeCodex(ctx context.Context, s *flow, code, verifier string) {
+func (a *app) fetchCodexToken(ctx context.Context, s *flow, code, verifier string) (*nativeToken, bool) {
 	var t nativeToken
 	form := url.Values{"grant_type": {"authorization_code"}, "client_id": {clientID}, "code": {code}, "code_verifier": {verifier}, "redirect_uri": {"https://auth.openai.com/deviceauth/callback"}}
 	status, err := a.device.request(ctx, exchangeEndpoint, "application/x-www-form-urlencoded", []byte(form.Encode()), &t)
 	if err != nil {
 		a.fail(s, "error", "Token exchange failed", err)
-		return
+		return nil, false
 	}
 	if status != 200 {
 		a.fail(s, "error", "Token exchange failed", httpFailure(status))
-		return
+		return nil, false
 	}
 	if t.identity() != nil {
 		a.fail(s, "error", "Token exchange failed", diagnostic("response is missing valid token or member identity fields"))
-		return
+		return nil, false
 	}
-	a.commitCredential(ctx, s, "codex", t.Account, t.Email, &t)
+	return &t, true
 }
 
-func (a *app) exchangeClaude(ctx context.Context, s *flow, code, state, verifier string) {
+func (a *app) exchangeCodex(ctx context.Context, s *flow, code, verifier string, releaseSlot func()) {
+	t, ok := a.fetchCodexToken(ctx, s, code, verifier)
+	releaseSlot()
+	if !ok {
+		return
+	}
+	a.commitWithAdopt(ctx, s, "codex", t.Account, t.Email, t)
+}
+
+func (a *app) exchangeClaude(ctx context.Context, s *flow, code, state, verifier string, releaseSlot func()) {
 	reqBody, _ := json.Marshal(struct {
 		GrantType    string `json:"grant_type"`
 		Code         string `json:"code"`
@@ -198,14 +218,17 @@ func (a *app) exchangeClaude(ctx context.Context, s *flow, code, state, verifier
 	}
 	status, err := a.device.doRequest(ctx, "POST", claudeTokenURL, "application/json", headers, reqBody, &resp)
 	if err != nil {
+		releaseSlot()
 		a.fail(s, "error", "Token exchange failed", err)
 		return
 	}
 	if status != 200 {
+		releaseSlot()
 		a.fail(s, "error", "Token exchange failed", httpFailure(status))
 		return
 	}
 	if resp.AccessToken == "" || resp.RefreshToken == "" || resp.ExpiresIn <= 0 || resp.ExpiresIn > 31536000 {
+		releaseSlot()
 		a.fail(s, "error", "Token exchange failed", diagnostic("response is missing valid Claude token fields"))
 		return
 	}
@@ -245,6 +268,7 @@ func (a *app) exchangeClaude(ctx context.Context, s *flow, code, state, verifier
 			}
 		}
 	}
+	releaseSlot()
 	if email == "" && accountUUID == "" {
 		a.fail(s, "error", "Token exchange failed", diagnostic("response is missing Claude account identity"))
 		return
@@ -262,7 +286,28 @@ func (a *app) exchangeClaude(ctx context.Context, s *flow, code, state, verifier
 		Type:             "claude",
 		Expired:          now.Add(time.Duration(resp.ExpiresIn) * time.Second).Format(time.RFC3339),
 	}
-	a.commitCredential(ctx, s, "claude", accountUUID, email, &tok)
+	a.commitWithAdopt(ctx, s, "claude", accountUUID, email, &tok)
+}
+
+func kimiAccountID(accessToken, refreshToken string) string {
+	if parts := strings.Split(accessToken, "."); len(parts) == 3 {
+		if raw, err := base64.RawURLEncoding.DecodeString(parts[1]); err == nil {
+			var claims struct {
+				Sub    string `json:"sub"`
+				UserID string `json:"user_id"`
+				UID    string `json:"uid"`
+			}
+			if json.Unmarshal(raw, &claims) == nil {
+				for _, v := range []string{claims.Sub, claims.UserID, claims.UID} {
+					if s := strings.TrimSpace(v); s != "" {
+						return "kimi-sub-" + s
+					}
+				}
+			}
+		}
+	}
+	sum := sha256.Sum256([]byte(refreshToken))
+	return "kimi-tok-" + hex.EncodeToString(sum[:16])
 }
 
 type kimiPollResult struct {
@@ -323,6 +368,7 @@ func (d *Device) pollKimiOnce(ctx context.Context, deviceCode, deviceID string) 
 			RefreshToken: resp.RefreshToken,
 			TokenType:    tokType,
 			Scope:        resp.Scope,
+			AccountID:    kimiAccountID(resp.AccessToken, resp.RefreshToken),
 			DeviceID:     deviceID,
 			Expired:      expired,
 			Type:         "kimi",
@@ -333,7 +379,7 @@ func (d *Device) pollKimiOnce(ctx context.Context, deviceCode, deviceID string) 
 	return kimiPollResult{}, httpFailure(status)
 }
 
-func (a *app) exchangeDevin(ctx context.Context, s *flow, code, verifier string) {
+func (a *app) exchangeDevin(ctx context.Context, s *flow, code, verifier string, releaseSlot func()) {
 	reqBody, _ := json.Marshal(map[string]string{
 		"code":          strings.TrimSpace(code),
 		"code_verifier": strings.TrimSpace(verifier),
@@ -343,15 +389,18 @@ func (a *app) exchangeDevin(ctx context.Context, s *flow, code, verifier string)
 	}
 	status, err := a.device.doRequest(ctx, "POST", devinTokenURL, "application/json", nil, reqBody, &resp)
 	if err != nil {
+		releaseSlot()
 		a.fail(s, "error", "Token exchange failed", err)
 		return
 	}
 	if status != 200 {
+		releaseSlot()
 		a.fail(s, "error", "Token exchange failed", httpFailure(status))
 		return
 	}
 	rawToken := strings.TrimSpace(resp.Token)
 	if rawToken == "" {
+		releaseSlot()
 		a.fail(s, "error", "Token exchange failed", diagnostic("response is missing Devin session token"))
 		return
 	}
@@ -369,6 +418,7 @@ func (a *app) exchangeDevin(ctx context.Context, s *flow, code, verifier string)
 		// Profile enrichment is best-effort, matching CPA's Devin auth record.
 		self.UserName, self.UserID, self.OrgID = "", "", ""
 	}
+	releaseSlot()
 	tok := devinToken{
 		Type:         "devin",
 		APIKey:       sessionToken,
@@ -379,5 +429,5 @@ func (a *app) exchangeDevin(ctx context.Context, s *flow, code, verifier string)
 		BaseURL:      devinServerBaseURL,
 		AuthKind:     "oauth",
 	}
-	a.commitCredential(ctx, s, "devin", tok.UserID, tok.UserName, &tok)
+	a.commitWithAdopt(ctx, s, "devin", tok.UserID, tok.UserName, &tok)
 }

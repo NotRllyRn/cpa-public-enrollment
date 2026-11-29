@@ -27,6 +27,7 @@ type Device struct {
 func newDevice(dir string) *Device {
 	return &Device{Dir: dir, HTTP: &http.Client{Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 }
+
 var allowedUpstreamEndpoints = map[string]string{
 	exchangeEndpoint: "OpenAI token service",
 	claudeTokenURL:   "Anthropic token service",
@@ -157,6 +158,7 @@ type kimiToken struct {
 	RefreshToken string `json:"refresh_token"`
 	TokenType    string `json:"token_type"`
 	Scope        string `json:"scope,omitempty"`
+	AccountID    string `json:"account_id,omitempty"`
 	DeviceID     string `json:"device_id,omitempty"`
 	Expired      string `json:"expired,omitempty"`
 	Type         string `json:"type"`
@@ -243,8 +245,9 @@ func sameCredential(provider, account, email string, c enrollmentCredential) boo
 		}
 		return strings.TrimSpace(email) != "" && strings.EqualFold(strings.TrimSpace(email), strings.TrimSpace(c.Email))
 	case "kimi":
-		// Kimi OAuth tokens carry no user email/ID; device_id matches when present.
-		return account != "" && account == c.DeviceID
+		// Match provider-verified Kimi account identity (JWT sub or refresh-token digest)
+		// so changing client-generated device_id cannot bypass duplicate detection.
+		return account != "" && (account == c.Account || account == c.DeviceID)
 	case "devin":
 		if account != "" && c.UserID != "" {
 			return account == c.UserID

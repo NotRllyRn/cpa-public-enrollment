@@ -165,7 +165,7 @@ const quiesceTimeout = 105 * time.Second
 func (r *runningPlugin) quiesce(timeout time.Duration) error {
 	r.app.mu.Lock()
 	r.app.closing = true
-	drained := r.app.saveDone
+	saveDone := r.app.saveDone
 	r.app.mu.Unlock()
 	r.cancel()
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -179,10 +179,14 @@ func (r *runningPlugin) quiesce(timeout time.Duration) error {
 		<-r.done
 		r.server = nil
 	}
-	if drained == nil {
-		r.app.webhook.stop()
-		return nil
-	}
+	drained := make(chan struct{})
+	go func() {
+		r.app.wg.Wait()
+		if saveDone != nil {
+			<-saveDone
+		}
+		close(drained)
+	}()
 	select {
 	case <-drained:
 		r.app.webhook.stop()
@@ -272,5 +276,5 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 	for _, f := range [][2]string{{"listen", "HTTP bind address; default 0.0.0.0:8318"}, {"public_origin", "Exact public HTTPS origin without trailing slash"}, {"cpa_url", "Private CPA management origin; default http://127.0.0.1:8317"}, {"management_key_file", "Absolute path to mounted management key file (not the key)"}, {"state_dir", "Absolute private persistent directory (0700)"}, {"operator_name", "Optional public operator display name; plain text, requires CPA restart to change"}, {"webhook_url", "Optional HTTPS URL for enrollment result JSON notifications; includes email when known; requires CPA restart to change"}} {
 		fields = append(fields, map[string]string{"Name": f[0], "Type": "string", "Description": f[1]})
 	}
-	return json.Marshal(map[string]any{"ok": true, "result": map[string]any{"schema_version": schemaVersion, "metadata": map[string]any{"Name": "Public Enrollment", "Version": "0.1.0", "Author": "NotRllyRn", "GitHubRepository": "https://github.com/NotRllyRn/cpa-public-enrollment", "ConfigFields": fields}, "capabilities": map[string]bool{"management_api": true}}})
+	return json.Marshal(map[string]any{"ok": true, "result": map[string]any{"schema_version": schemaVersion, "metadata": map[string]any{"Name": "Public Enrollment", "Version": "0.2.1", "Author": "NotRllyRn", "GitHubRepository": "https://github.com/NotRllyRn/cpa-public-enrollment", "ConfigFields": fields}, "capabilities": map[string]bool{"management_api": true}}})
 }

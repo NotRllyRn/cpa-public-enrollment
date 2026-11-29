@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"io"
 	"mime"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -49,15 +50,104 @@ func (a *app) pruneSessions(now time.Time) {
 		}
 	}
 }
+
+// evictIdleSession reclaims the oldest idle (unstarted) session when the map is
+// full so anonymous /session floods cannot lock out active visitors.
+// Caller holds a.mu.
+func (a *app) evictIdleSession() bool {
+	var oldestID string
+	var oldestAt time.Time
+	for id, s := range a.sessions {
+		if s.Status != "idle" {
+			continue
+		}
+		if oldestID == "" || s.Created.Before(oldestAt) {
+			oldestID = id
+			oldestAt = s.Created
+		}
+	}
+	if oldestID == "" {
+		return false
+	}
+	delete(a.sessions, oldestID)
+	return true
+}
+
 func (a *app) newSession(w http.ResponseWriter, now time.Time, p providerSpec) *flow {
 	id := nonce()
-	s := &flow{Provider: p.ID, Owner: pendingOwner(id), CSRF: nonce(), Status: "idle", Expires: now.Add(15 * time.Minute)}
+	s := &flow{Provider: p.ID, Owner: pendingOwner(id), CSRF: nonce(), Status: "idle", Created: now, Expires: now.Add(15 * time.Minute)}
 	a.sessions[id] = s
 	// Server-owned retention lets a surviving cookie explain lost state after
 	// expiry or replacement instead of silently starting another enrollment.
 	http.SetCookie(w, &http.Cookie{Name: p.CookieName, Value: id, Path: "/", Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode})
 	return s
 }
+
+func clientKey(r *http.Request) string {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err == nil && host != "" {
+		return host
+	}
+	return strings.TrimSpace(r.RemoteAddr)
+}
+
+// allowRate enforces a bounded per-key sliding-window rate limit. Caller holds a.mu.
+func (a *app) allowRate(key string, now time.Time, limit int, window time.Duration) bool {
+	if key == "" {
+		return true
+	}
+	if a.rateLimits == nil {
+		a.rateLimits = make(map[string][]time.Time)
+	}
+	cutoff := now.Add(-window)
+	if len(a.rateLimits) >= 4096 {
+		for k, times := range a.rateLimits {
+			kept := times[:0]
+			for _, t := range times {
+				if t.After(cutoff) {
+					kept = append(kept, t)
+				}
+			}
+			if len(kept) == 0 {
+				delete(a.rateLimits, k)
+			} else {
+				a.rateLimits[k] = kept
+			}
+		}
+		if len(a.rateLimits) >= 4096 {
+			// Hard cap fallback: shed map to prevent unbounded memory growth.
+			a.rateLimits = make(map[string][]time.Time)
+		}
+	}
+	times := a.rateLimits[key]
+	kept := times[:0]
+	for _, t := range times {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) >= limit {
+		a.rateLimits[key] = kept
+		return false
+	}
+	a.rateLimits[key] = append(kept, now)
+	return true
+}
+
+func acquireSlot(ch *chan struct{}, capacity int) (func(), bool) {
+	if *ch == nil {
+		*ch = make(chan struct{}, capacity)
+	}
+	select {
+	case *ch <- struct{}{}:
+		var once sync.Once
+		c := *ch
+		return func() { once.Do(func() { <-c }) }, true
+	default:
+		return nil, false
+	}
+}
+
 func sessionError(w http.ResponseWriter, status int, code, message string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -74,6 +164,7 @@ type flow struct {
 	Verifier    string    `json:"-"`
 	State       string    `json:"-"`
 	DeviceID    string    `json:"-"`
+	Created     time.Time `json:"-"`
 	CSRF        string    `json:"csrf"`
 	Status      string    `json:"status"`
 	Message     string    `json:"message,omitempty"`
@@ -102,6 +193,9 @@ type app struct {
 	closing          bool
 	mu               sync.Mutex
 	sessions         map[string]*flow
+	rateLimits       map[string][]time.Time
+	pollSlots        chan struct{}
+	exchangeSlots    chan struct{}
 	origin           string
 	operatorName     string
 	device           *Device
@@ -150,28 +244,37 @@ func (a *app) serveStatic(w http.ResponseWriter, r *http.Request) {
 	sessionError(w, 404, "not_found", "Unknown page.")
 }
 
-// launchSave starts a bounded save goroutine. Caller holds a.mu and a.adopt.
-func (a *app) launchSave(s *flow, fn func(context.Context)) {
+// launchExchange runs an upstream token exchange in the background without
+// holding a.adopt; a.adopt is acquired only after the provider issues a valid token.
+// Caller holds a.mu.
+func (a *app) launchExchange(s *flow, releaseSlot func(), fn func(context.Context, func())) {
 	s.Status = "saving"
 	s.ID, s.Code, s.Lease, s.AuthURL, s.Verifier, s.State, s.DeviceID = "", "", "", "", "", "", ""
 	s.PollUntil = time.Time{}
 	a.wg.Add(1)
-	done := make(chan struct{})
-	a.saveDone = done
 	go func() {
 		defer a.wg.Done()
-		defer close(done)
-		a.runSave(fn)
+		defer releaseSlot()
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		defer cancel()
+		fn(ctx, releaseSlot)
 	}()
 }
 
-// handleKimiPoll performs one server-side Kimi device-token check under a.adopt
-// and a.wg/saveDone so issued tokens are never dropped and shutdown waits cleanly.
+// handleKimiPoll performs one server-side Kimi device-token check without holding
+// a.adopt, using a bounded poll slot and a.wg so unapproved polls never block
+// saves across providers and shutdown/quiesce still drains cleanly.
 // Caller holds a.mu; this function always releases a.mu before returning.
 func (a *app) handleKimiPoll(w http.ResponseWriter, r *http.Request, s *flow, now time.Time) {
-	if !a.adopt.TryLock() {
+	if !a.allowRate("up:"+clientKey(r), now, 30, time.Minute) {
 		a.mu.Unlock()
-		sessionError(w, 503, "save_busy", "Another save is in progress. Retrying approval delivery shortly.")
+		sessionError(w, 429, "rate_limited", "Too many sign-in checks. Wait a moment and try again.")
+		return
+	}
+	releaseSlot, ok := acquireSlot(&a.pollSlots, 4)
+	if !ok {
+		a.mu.Unlock()
+		sessionError(w, 503, "save_busy", "Another sign-in check is in progress. Retrying shortly.")
 		return
 	}
 	lease := nonce()
@@ -181,25 +284,19 @@ func (a *app) handleKimiPoll(w http.ResponseWriter, r *http.Request, s *flow, no
 	s.Until = now.Add(time.Duration(s.Interval) * time.Second)
 	s.PollUntil = now.Add(20 * time.Second)
 	a.wg.Add(1)
-	done := make(chan struct{})
-	a.saveDone = done
 	a.mu.Unlock()
 
 	pollCtx, cancel := context.WithTimeout(r.Context(), 7*time.Second)
 	res, err := a.device.pollKimiOnce(pollCtx, deviceCode, deviceID)
 	cancel()
+	releaseSlot()
 
 	a.mu.Lock()
-	release := func() {
-		a.adopt.Unlock()
-		close(done)
-		a.wg.Done()
-	}
 	if s.Status != "waiting" || s.Lease != lease {
 		out := *s
 		out.Lease = ""
 		a.mu.Unlock()
-		release()
+		a.wg.Done()
 		respond(w, out)
 		return
 	}
@@ -214,7 +311,7 @@ func (a *app) handleKimiPoll(w http.ResponseWriter, r *http.Request, s *flow, no
 		out := *s
 		out.Lease = ""
 		a.mu.Unlock()
-		release()
+		a.wg.Done()
 		respond(w, out)
 		return
 	}
@@ -226,7 +323,7 @@ func (a *app) handleKimiPoll(w http.ResponseWriter, r *http.Request, s *flow, no
 		out := *s
 		out.Lease = ""
 		a.mu.Unlock()
-		release()
+		a.wg.Done()
 		respond(w, out)
 		return
 	}
@@ -240,7 +337,7 @@ func (a *app) handleKimiPoll(w http.ResponseWriter, r *http.Request, s *flow, no
 		out := *s
 		out.Lease = ""
 		a.mu.Unlock()
-		release()
+		a.wg.Done()
 		respond(w, out)
 		return
 	}
@@ -251,8 +348,9 @@ func (a *app) handleKimiPoll(w http.ResponseWriter, r *http.Request, s *flow, no
 		tok := res.Token
 		go func() {
 			defer a.wg.Done()
-			defer close(done)
-			a.runSave(func(ctx context.Context) { a.commitCredential(ctx, s, "kimi", tok.DeviceID, "", tok) })
+			ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+			defer cancel()
+			a.commitWithAdopt(ctx, s, "kimi", tok.AccountID, "", tok)
 		}()
 		out := *s
 		out.Lease = ""
@@ -264,7 +362,7 @@ func (a *app) handleKimiPoll(w http.ResponseWriter, r *http.Request, s *flow, no
 	s.PollUntil = time.Time{}
 	out := *s
 	a.mu.Unlock()
-	release()
+	a.wg.Done()
 	respond(w, out)
 }
 
@@ -344,7 +442,7 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		if s == nil && len(a.sessions) >= 2048 {
+		if s == nil && len(a.sessions) >= 2048 && !a.evictIdleSession() {
 			a.mu.Unlock()
 			sessionError(w, 503, "busy", "Service is busy. Try again shortly.")
 			return
@@ -380,7 +478,12 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				sessionError(w, 409, "session_lost", lostSessionMessage)
 				return
 			}
-			if len(a.sessions) >= 2048 {
+			if !a.allowRate("sess:"+clientKey(r), now, 60, time.Minute) {
+				a.mu.Unlock()
+				sessionError(w, 429, "rate_limited", "Too many sign-in sessions started. Wait a moment and try again.")
+				return
+			}
+			if len(a.sessions) >= 2048 && !a.evictIdleSession() {
 				a.mu.Unlock()
 				sessionError(w, 503, "busy", "Service is busy. Try again shortly.")
 				return
@@ -538,6 +641,11 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				respond(w, out)
 				return
 			}
+			if !a.allowRate("up:"+clientKey(r), now, 30, time.Minute) {
+				a.mu.Unlock()
+				sessionError(w, 429, "rate_limited", "Too many sign-in attempts. Wait a moment and try again.")
+				return
+			}
 			if p.Mode == modePKCEPaste {
 				if s.Status != "waiting" || s.Verifier == "" || s.State == "" || strings.TrimSpace(in.AuthorizationCode) == "" {
 					a.mu.Unlock()
@@ -559,16 +667,17 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					sessionError(w, 400, "invalid_code", "The pasted code is invalid.")
 					return
 				}
-				if !a.adopt.TryLock() {
+				releaseSlot, ok := acquireSlot(&a.exchangeSlots, 4)
+				if !ok {
 					a.mu.Unlock()
 					sessionError(w, 503, "save_busy", "Another save is in progress. Retrying approval delivery shortly.")
 					return
 				}
 				verifier := s.Verifier
 				if p.ID == "claude" {
-					a.launchSave(s, func(ctx context.Context) { a.exchangeClaude(ctx, s, code, state, verifier) })
+					a.launchExchange(s, releaseSlot, func(ctx context.Context, rel func()) { a.exchangeClaude(ctx, s, code, state, verifier, rel) })
 				} else {
-					a.launchSave(s, func(ctx context.Context) { a.exchangeDevin(ctx, s, code, verifier) })
+					a.launchExchange(s, releaseSlot, func(ctx context.Context, rel func()) { a.exchangeDevin(ctx, s, code, verifier, rel) })
 				}
 			} else if p.Mode == modeDeviceBrowser {
 				if s.Status != "waiting" || s.Lease == "" || in.Lease != s.Lease || now.After(s.pollDeadline()) || in.AuthorizationCode == "" || in.Verifier == "" {
@@ -576,13 +685,14 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					sessionError(w, 409, "stale_approval", "This approval is no longer current. Check sign-in status before taking further action.")
 					return
 				}
-				if !a.adopt.TryLock() {
+				releaseSlot, ok := acquireSlot(&a.exchangeSlots, 4)
+				if !ok {
 					a.mu.Unlock()
 					sessionError(w, 503, "save_busy", "Another save is in progress. Retrying approval delivery shortly.")
 					return
 				}
 				code, verifier := in.AuthorizationCode, in.Verifier
-				a.launchSave(s, func(ctx context.Context) { a.exchangeCodex(ctx, s, code, verifier) })
+				a.launchExchange(s, releaseSlot, func(ctx context.Context, rel func()) { a.exchangeCodex(ctx, s, code, verifier, rel) })
 			} else {
 				a.mu.Unlock()
 				sessionError(w, 409, "stale_approval", "This approval is no longer current.")

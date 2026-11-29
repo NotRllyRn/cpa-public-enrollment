@@ -203,19 +203,14 @@ func TestKimiEnrollmentFlow(t *testing.T) {
 		t.Fatal(w.Body.String())
 	}
 
-	// Busy adoption lock must return 503 save_busy before polling Kimi so issued tokens are never dropped.
+	// First poll: pending (HTTP 200 authorization_pending) must NOT hold a.adopt.
 	a.sessions[c.Value].Until = time.Now().Add(-time.Second)
 	a.adopt.Lock()
-	wBusy := request(a, "/kimi/poll", map[string]any{"CSRF": s.CSRF}, c, a.origin)
-	a.adopt.Unlock()
-	requireSessionError(t, wBusy, "save_busy")
-	if pollCount != 0 {
-		t.Fatalf("polled Kimi while adoption lock was held: %d", pollCount)
-	}
-
-	// First poll: pending (HTTP 200 authorization_pending)
-	a.sessions[c.Value].Until = time.Now().Add(-time.Second)
 	w = request(a, "/kimi/poll", map[string]any{"CSRF": s.CSRF}, c, a.origin)
+	a.adopt.Unlock()
+	if w.Code != 200 {
+		t.Fatalf("kimi pending poll should not be blocked by adopt lock: %d %s", w.Code, w.Body.String())
+	}
 	_ = json.Unmarshal(w.Body.Bytes(), &s)
 	if s.Status != "waiting" {
 		t.Fatalf("expected waiting on pending, got %+v", s)
@@ -329,5 +324,37 @@ func TestProviderSessionsAndPendingAreIsolated(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(a.device.Dir, codexFile)); err != nil {
 		t.Fatal("codex pending file removed by claude reset")
+	}
+}
+
+func TestIdleSessionFloodEvictsIdleAndProtectsVisitors(t *testing.T) {
+	a := testApp(t)
+	now := time.Now()
+	for i := 0; i < 2048; i++ {
+		a.sessions[fmt.Sprintf("idle-%d", i)] = &flow{
+			Provider: "codex", Status: "idle",
+			Created: now.Add(-time.Duration(2048-i) * time.Second),
+			Expires: now.Add(15 * time.Minute),
+		}
+	}
+	w := request(a, "/claude/session", map[string]any{}, nil, a.origin)
+	if w.Code != 200 {
+		t.Fatalf("expected idle eviction to allow new session, got %d %s", w.Code, w.Body.String())
+	}
+	if _, stillOldest := a.sessions["idle-0"]; stillOldest {
+		t.Fatal("oldest idle session was not evicted")
+	}
+}
+
+func TestKimiDuplicateUsesVerifiedAccountIdentity(t *testing.T) {
+	jwtPayload := "eyJzdWIiOiJraW1pLXVzZXItNDIifQ" // {"sub":"kimi-user-42"}
+	id1 := kimiAccountID("hdr."+jwtPayload+".sig1", "refresh-1")
+	id2 := kimiAccountID("hdr."+jwtPayload+".sig2", "refresh-2")
+	if id1 != "kimi-sub-kimi-user-42" || id1 != id2 {
+		t.Fatalf("expected stable kimi sub identity, got %q and %q", id1, id2)
+	}
+	cred := enrollmentCredential{credentialIdentity: credentialIdentity{Type: "kimi", Account: id1, DeviceID: "old-device"}}
+	if !sameCredential("kimi", id2, "", cred) {
+		t.Fatal("same kimi account with different device_id was not detected as duplicate")
 	}
 }
