@@ -27,16 +27,39 @@ type Device struct {
 func newDevice(dir string) *Device {
 	return &Device{Dir: dir, HTTP: &http.Client{Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 }
+var allowedUpstreamEndpoints = map[string]string{
+	exchangeEndpoint: "OpenAI token service",
+	claudeTokenURL:   "Anthropic token service",
+	claudeProfileURL: "Anthropic profile service",
+	kimiTokenURL:     "Kimi token service",
+	devinTokenURL:    "Devin token service",
+	devinSelfURL:     "Devin profile service",
+}
+
 func (d *Device) request(ctx context.Context, endpoint, content string, body []byte, out any) (int, error) {
-	if endpoint != exchangeEndpoint {
+	return d.doRequest(ctx, "POST", endpoint, content, nil, body, out)
+}
+
+func (d *Device) doRequest(ctx context.Context, method, endpoint, content string, headers map[string]string, body []byte, out any) (int, error) {
+	serviceName, ok := allowedUpstreamEndpoints[endpoint]
+	if !ok {
 		return 0, errDevice
 	}
-	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewReader(body))
+	var reader io.Reader
+	if len(body) > 0 {
+		reader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, reader)
 	if err != nil {
 		return 0, errDevice
 	}
-	req.Header.Set("Content-Type", content)
+	if content != "" {
+		req.Header.Set("Content-Type", content)
+	}
 	req.Header.Set("Accept", "application/json")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
 	// Enforce redirect refusal even if a caller supplies a custom transport.
 	client := *d.HTTP
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
@@ -46,12 +69,9 @@ func (d *Device) request(ctx context.Context, endpoint, content string, body []b
 		if ctx.Err() != nil {
 			return 0, diagnostic(safeReason(ctx.Err()))
 		}
-		return 0, diagnostic("OpenAI token service could not be reached")
+		return 0, diagnostic(serviceName + " could not be reached")
 	}
 	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		return res.StatusCode, nil
-	}
 	raw, err := io.ReadAll(io.LimitReader(res.Body, (1<<20)+1))
 	if err != nil {
 		return res.StatusCode, diagnostic("could not read token response")
@@ -59,7 +79,13 @@ func (d *Device) request(ctx context.Context, endpoint, content string, body []b
 	if len(raw) > 1<<20 {
 		return res.StatusCode, diagnostic("token response exceeded the size limit")
 	}
-	if res.StatusCode == 200 && out != nil {
+	if res.StatusCode != http.StatusOK {
+		if out != nil && len(raw) > 0 {
+			_ = json.Unmarshal(raw, out)
+		}
+		return res.StatusCode, nil
+	}
+	if out != nil {
 		if json.Unmarshal(raw, out) != nil {
 			return res.StatusCode, diagnostic("token service returned invalid JSON")
 		}
@@ -112,17 +138,63 @@ func (t *nativeToken) identity() error {
 	return nil
 }
 
+type claudeToken struct {
+	IDToken          string   `json:"id_token"`
+	AccessToken      string   `json:"access_token"`
+	RefreshToken     string   `json:"refresh_token"`
+	LastRefresh      string   `json:"last_refresh"`
+	Email            string   `json:"email"`
+	AccountUUID      string   `json:"account_uuid,omitempty"`
+	OrganizationUUID string   `json:"organization_uuid,omitempty"`
+	OrganizationName string   `json:"organization_name,omitempty"`
+	DeviceIDs        []string `json:"claude_device_ids,omitempty"`
+	Type             string   `json:"type"`
+	Expired          string   `json:"expired"`
+}
+
+type kimiToken struct {
+	AccessToken  string `json:"access_token"`
+	RefreshToken string `json:"refresh_token"`
+	TokenType    string `json:"token_type"`
+	Scope        string `json:"scope,omitempty"`
+	DeviceID     string `json:"device_id,omitempty"`
+	Expired      string `json:"expired,omitempty"`
+	Type         string `json:"type"`
+	Domain       string `json:"domain,omitempty"`
+	BaseURL      string `json:"base_url,omitempty"`
+}
+
+type devinToken struct {
+	Type         string `json:"type"`
+	APIKey       string `json:"api_key"`
+	SessionToken string `json:"session_token"`
+	UserName     string `json:"user_name,omitempty"`
+	UserID       string `json:"user_id,omitempty"`
+	OrgID        string `json:"org_id,omitempty"`
+	BaseURL      string `json:"base_url,omitempty"`
+	AuthKind     string `json:"auth_kind"`
+}
+
+type credentialIdentity struct {
+	Provider    string `json:"provider"`
+	Type        string `json:"type"`
+	Account     string `json:"account_id"`
+	AccountUUID string `json:"account_uuid"`
+	DeviceID    string `json:"device_id"`
+	UserID      string `json:"user_id"`
+	UserName    string `json:"user_name"`
+	Email       string `json:"email"`
+	Label       string `json:"label"`
+}
+
 // CPA v8 runtime inventory, not a token verification result.
 type enrollmentCredential struct {
-	Name     string `json:"name"`
-	ID       string `json:"id"`
-	Provider string `json:"provider"`
-	Type     string `json:"type"`
-	Account  string `json:"account_id"`
-	Email    string `json:"email"`
-	Source   string `json:"source"`
-	Adopted  bool   `json:"adopted"`
-	Claims   struct {
+	Name    string `json:"name"`
+	ID      string `json:"id"`
+	Source  string `json:"source"`
+	Adopted bool   `json:"adopted"`
+	credentialIdentity
+	Claims struct {
 		Account string `json:"chatgpt_account_id"`
 		Auth    struct {
 			Account string `json:"chatgpt_account_id"`
@@ -135,6 +207,21 @@ func sameMember(account, email, otherAccount, otherEmail string) bool {
 	return account != "" && account == otherAccount && strings.TrimSpace(email) != "" && strings.EqualFold(strings.TrimSpace(email), strings.TrimSpace(otherEmail))
 }
 
+func (c credentialIdentity) kind() string {
+	if c.Type != "" {
+		return c.Type
+	}
+	return c.Provider
+}
+
+func (c credentialIdentity) matchesProvider(provider string) bool {
+	k := c.kind()
+	if k == provider {
+		return true
+	}
+	return provider == "codex" && k == ""
+}
+
 func (c enrollmentCredential) account() string {
 	if c.Account != "" {
 		return c.Account
@@ -143,6 +230,38 @@ func (c enrollmentCredential) account() string {
 		return c.Claims.Account
 	}
 	return c.Claims.Auth.Account
+}
+
+func sameCredential(provider, account, email string, c enrollmentCredential) bool {
+	if !c.matchesProvider(provider) {
+		return false
+	}
+	switch provider {
+	case "claude":
+		if account != "" && c.AccountUUID != "" {
+			return account == c.AccountUUID && (email == "" || strings.EqualFold(strings.TrimSpace(email), strings.TrimSpace(c.Email)))
+		}
+		return strings.TrimSpace(email) != "" && strings.EqualFold(strings.TrimSpace(email), strings.TrimSpace(c.Email))
+	case "kimi":
+		// Kimi OAuth tokens carry no user email/ID; device_id matches when present.
+		return account != "" && account == c.DeviceID
+	case "devin":
+		if account != "" && c.UserID != "" {
+			return account == c.UserID
+		}
+		if name := strings.TrimSpace(email); name != "" {
+			if strings.EqualFold(name, strings.TrimSpace(c.UserName)) {
+				return true
+			}
+			// CPA v8 inventory exposes Devin credentials via label ("Devin (<user>)" or "Devin (<user> - <email>)").
+			if strings.HasPrefix(c.Label, "Devin ("+name+")") || strings.HasPrefix(c.Label, "Devin ("+name+" - ") {
+				return true
+			}
+		}
+		return false
+	default:
+		return sameMember(account, email, c.account(), c.Email)
+	}
 }
 func (d *Device) prepare() error {
 	if d.Dir == "" {
@@ -170,7 +289,11 @@ func (d *Device) prepare() error {
 }
 
 // Never retry a write, even after restart. Pending files are recovery evidence, not a replay queue.
-func (d *Device) persist(name string, t *nativeToken) (result error) {
+func (d *Device) persist(name string, t *nativeToken) error {
+	return d.persistJSON(name, t)
+}
+
+func (d *Device) persistJSON(name string, payload any) (result error) {
 	defer func() {
 		if result != nil {
 			result = diagnostic("local credential write or sync failed: " + safeReason(result))
@@ -193,7 +316,7 @@ func (d *Device) persist(name string, t *nativeToken) (result error) {
 	if err != nil {
 		return err
 	}
-	err = json.NewEncoder(f).Encode(t)
+	err = json.NewEncoder(f).Encode(payload)
 	if err == nil {
 		err = f.Sync()
 	}
@@ -215,6 +338,10 @@ func (d *Device) persist(name string, t *nativeToken) (result error) {
 	return nil
 }
 func (d *Device) checkPending(name, account, email string) error {
+	return d.checkPendingFor("codex", name, account, email)
+}
+
+func (d *Device) checkPendingFor(provider, name, account, email string) error {
 	entries, err := os.ReadDir(d.Dir)
 	if os.IsNotExist(err) {
 		return nil
@@ -239,13 +366,24 @@ func (d *Device) checkPending(name, account, email string) error {
 		if err != nil {
 			return diagnostic("could not read an existing pending credential: " + safeReason(err))
 		}
-		var t nativeToken
-		err = json.NewDecoder(io.LimitReader(f, 1<<20)).Decode(&t)
+		var id credentialIdentity
+		err = json.NewDecoder(io.LimitReader(f, 1<<20)).Decode(&id)
 		_ = f.Close()
-		if err != nil || t.Account == "" || strings.TrimSpace(t.Email) == "" {
+		if err != nil {
 			return diagnostic("an existing pending credential has unreadable or incomplete member identity; duplicate checking is unsafe")
 		}
-		if sameMember(t.Account, t.Email, account, email) {
+		cred := enrollmentCredential{credentialIdentity: id}
+		recProvider := cred.kind()
+		if recProvider == "" {
+			recProvider = "codex"
+		}
+		if recProvider != provider {
+			continue
+		}
+		if provider == "codex" && (cred.account() == "" || strings.TrimSpace(cred.Email) == "") {
+			return diagnostic("an existing pending credential has unreadable or incomplete member identity; duplicate checking is unsafe")
+		}
+		if sameCredential(provider, account, email, cred) {
 			return diagnostic("an earlier pending enrollment exists for this member; reset its original session or wait up to 10 minutes before retrying; local cleanup does not undo a CPA import")
 		}
 	}

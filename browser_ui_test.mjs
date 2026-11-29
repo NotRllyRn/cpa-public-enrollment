@@ -63,7 +63,7 @@ async function pageFor(initial,{viewport={width:900,height:1000},colorScheme='li
   if(url.origin!==base)throw Error('Unexpected external request: '+url);
   return route.continue();
  });
- await page.goto(base);
+ await page.goto(base + '/codex/');
  await page.waitForFunction(()=>document.getElementById('state-title').textContent!=='Checking sign-in status');
  return {page,context,calls,errors,setState:s=>{state=s;}};
 }

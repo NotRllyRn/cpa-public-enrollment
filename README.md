@@ -1,6 +1,6 @@
 # CPA public enrollment
 
-A native CPA plugin for consenting visitors to grant CPA ongoing ChatGPT access. Targets CPA v8.0.63 (ABI 1, schema 10), with an optional standalone CLI. Not yet production-validated.
+A native CPA plugin for consenting visitors to connect **Codex**, **Claude Code**, **Kimi Code**, or **Devin** accounts to CPA from a public landing page (`/` → `/codex/`, `/claude/`, `/kimi/`, `/devin/`). Targets CPA v8.0.63+ (ABI 1, schema 10), with an optional standalone CLI. Not yet production-validated.
 
 ## Native plugin
 
@@ -22,7 +22,7 @@ go run .
 
 These are companion settings, not CPA keys. Origin has no trailing slash. Keep the key server-only (0600); state is 0700, pending files 0600. Use trusted HTTPS for management outside an isolated network. Allow 110 seconds for shutdown.
 
-**Browser → OpenAI:** create/poll device codes. **Go → OpenAI:** exchange approved code + verifier; long-lived tokens never enter JS. **Go → CPA:** one durable import and adoption check; CPA owns refresh. No token-upload API or server-originated device adapter.
+**Browser → Provider:** Codex creates/polls OpenAI device codes directly; Kimi creates device codes directly; Claude Code and Devin open official hosted sign-in pages (no broken localhost redirects). **Go → Provider:** exchanges approved codes (and polls Kimi tokens) server-side; long-lived tokens never enter JS. **Go → CPA:** one durable import and adoption check; CPA owns refresh. No token-upload API.
 
 See [security, recovery and prototype limitations](docs/prototype.md) before use. Actual browser CORS/login and deployed CPA import still need authorized manual testing. JWT claims are decoded, **not cryptographically verified**. Ambiguous imports require operator review, never blind reupload.
 

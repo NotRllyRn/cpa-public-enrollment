@@ -16,6 +16,7 @@ import (
 // Notifications are deliberately lossy and never participate in saving credentials.
 type notification struct {
 	Event     string    `json:"event"`
+	Provider  string    `json:"provider,omitempty"`
 	Status    string    `json:"status"`
 	Timestamp time.Time `json:"timestamp"`
 	Email     string    `json:"email,omitempty"`
@@ -45,7 +46,8 @@ func webhookPayload(raw string, n notification) any {
 	if err != nil || (u.Hostname() != "discord.com" && u.Hostname() != "discordapp.com") || !strings.HasPrefix(u.Path, "/api/webhooks/") {
 		return n
 	}
-	text := "Codex enrollment: " + n.Status
+	label := providerOrDefault(n.Provider).Name
+	text := label + " enrollment: " + n.Status
 	if n.Email != "" {
 		text += "\nEmail: " + n.Email
 	}
@@ -120,7 +122,7 @@ func (a *app) notify(s *flow, event string) {
 		}
 		a.lastClientReport = now
 	}
-	n := notification{Event: event, Status: s.Status, Timestamp: time.Now().UTC(), Email: s.Email}
+	n := notification{Event: event, Provider: s.Provider, Status: s.Status, Timestamp: time.Now().UTC(), Email: s.Email}
 	switch s.Status {
 	case "error":
 		n.Error = "Enrollment failed."

@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Connect an account | CPA enrollment</title>
+  <link rel="stylesheet" href="/enroll.css">
+</head>
+<body>
+<main>
+  <article class="card" aria-labelledby="title">
+    <header>
+      <p class="kicker">CPA enrollment</p>
+      <h1 id="title">Choose a provider</h1>
+      <p class="operator">Connect an account to <span id="operator-name">{{OPERATOR_NAME}}</span>. Choosing a provider opens its review page first.</p>
+    </header>
+    <nav class="provider-list" aria-label="Sign-in providers">
+      {{PROVIDER_LINKS}}
+    </nav>
+    <details class="learn-more">
+      <summary>Who runs this?</summary>
+      <div>
+        <p><strong>Operator.</strong> {{OPERATOR_NAME}}. For help, contact the person who shared this link.</p>
+        <p><strong>No sign-in starts here.</strong> Nothing is requested until you review access and select Start on a provider page.</p>
+      </div>
+    </details>
+    <footer>Independently operated. Not affiliated with OpenAI, Anthropic, Moonshot AI, or Devin.</footer>
+  </article>
+</main>
+</body>
+</html>

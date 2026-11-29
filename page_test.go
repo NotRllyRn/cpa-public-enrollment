@@ -29,7 +29,11 @@ func TestOperatorNameIsPlainText(t *testing.T) {
 func TestEmbeddedEnrollmentAssets(t *testing.T) {
 	a := testApp(t)
 	for _, asset := range []struct{ path, contentType, body string }{
-		{"/", "text/html; charset=utf-8", enrollmentPage("")},
+		{"/", "text/html; charset=utf-8", landingPage("")},
+		{"/codex/", "text/html; charset=utf-8", enrollmentPage("")},
+		{"/claude/", "text/html; charset=utf-8", providerPage(providers["claude"], "")},
+		{"/kimi/", "text/html; charset=utf-8", providerPage(providers["kimi"], "")},
+		{"/devin/", "text/html; charset=utf-8", providerPage(providers["devin"], "")},
 		{"/app.js", "text/javascript; charset=utf-8", script},
 		{"/enroll.css", "text/css; charset=utf-8", stylesheet},
 	} {

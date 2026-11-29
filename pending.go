@@ -16,11 +16,22 @@ func pendingOwner(cookie string) string {
 	sum := sha256.Sum256([]byte(cookie))
 	return hex.EncodeToString(sum[:])
 }
+func pendingPrefix(name string) (string, bool) {
+	for _, p := range providers {
+		prefix := p.FilePrefix + "-"
+		if strings.HasPrefix(name, prefix) {
+			return prefix, true
+		}
+	}
+	return "", false
+}
+
 func pendingName(name string) bool {
-	if !strings.HasPrefix(name, "codex-device-") || !strings.HasSuffix(name, ".json") {
+	prefix, ok := pendingPrefix(name)
+	if !ok || !strings.HasSuffix(name, ".json") {
 		return false
 	}
-	parts := strings.Split(strings.TrimSuffix(strings.TrimPrefix(name, "codex-device-"), ".json"), "-")
+	parts := strings.Split(strings.TrimSuffix(strings.TrimPrefix(name, prefix), ".json"), "-")
 	if len(parts) != 1 && len(parts) != 2 {
 		return false
 	}
@@ -37,6 +48,10 @@ func pendingName(name string) bool {
 
 // Caller holds adoption lock. Never follows links or touches CPA's inventory.
 func (d *Device) cleanupPending(now time.Time, owner string) error {
+	return d.cleanupPendingPrefix(now, owner, "")
+}
+
+func (d *Device) cleanupPendingPrefix(now time.Time, owner, filePrefix string) error {
 	if d == nil || d.Dir == "" {
 		return nil
 	}
@@ -55,7 +70,11 @@ func (d *Device) cleanupPending(now time.Time, owner string) error {
 		return err
 	}
 	for _, e := range entries {
-		if !pendingName(e.Name()) {
+		prefix, ok := pendingPrefix(e.Name())
+		if !ok || !pendingName(e.Name()) {
+			continue
+		}
+		if filePrefix != "" && prefix != filePrefix+"-" {
 			continue
 		}
 		info, err := os.Lstat(filepath.Join(d.Dir, e.Name()))
@@ -65,7 +84,7 @@ func (d *Device) cleanupPending(now time.Time, owner string) error {
 		if !info.Mode().IsRegular() {
 			return diagnostic("pending credential is not a regular file")
 		}
-		owned := owner != "" && strings.HasPrefix(e.Name(), "codex-device-"+owner+"-")
+		owned := owner != "" && strings.HasPrefix(e.Name(), prefix+owner+"-")
 		if (owner != "" && owned) || (owner == "" && !now.Before(info.ModTime().Add(pendingTTL))) {
 			if err := os.Remove(filepath.Join(d.Dir, e.Name())); err != nil {
 				return err

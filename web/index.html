@@ -4,18 +4,25 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>Connect Codex | CPA enrollment</title>
+  <title>Connect {{PROVIDER_NAME}} | CPA enrollment</title>
   <link rel="stylesheet" href="/enroll.css">
   <script src="/app.js" defer></script>
 </head>
 <body>
 <main>
-  <article class="card" aria-labelledby="title">
+  <article class="card" id="card" aria-labelledby="title"
+    data-provider="{{PROVIDER_ID}}"
+    data-mode="{{PROVIDER_MODE}}"
+    data-api-base="/{{PROVIDER_ID}}"
+    data-provider-name="{{PROVIDER_NAME}}"
+    data-vendor="{{VENDOR_NAME}}"
+    data-destination="{{DESTINATION}}">
     <header>
-      <h1 id="title">Connect Codex</h1>
+      <a class="back-link" id="back-link" href="/">← All providers</a>
+      <h1 id="title">Connect {{PROVIDER_NAME}}</h1>
       <ol class="progress" aria-label="Connection stages">
         <li id="stage-review">1. Review access</li>
-        <li id="stage-approve">2. Approve at OpenAI</li>
+        <li id="stage-approve">{{APPROVE_STEP}}</li>
         <li id="stage-confirm">3. Confirm connection</li>
       </ol>
     </header>
@@ -26,10 +33,10 @@
       </div>
       <p id="status" role="status" aria-live="polite" aria-atomic="true">Checking whether a sign-in is already in progress. No new code is being requested.</p>
       <div class="notice" id="disclosure" hidden>
-        <p>By selecting Start, you allow this operator to use your Codex access and available usage.</p>
+        <p>By selecting Start, you allow this operator ({{OPERATOR_NAME}}) to use your {{PROVIDER_NAME}} access and available usage.</p>
       </div>
       <div id="instructions" hidden>
-        <p>Copy your code, then enter it on the OpenAI page.</p>
+        <p id="device-lead">Copy your code, then enter it on the {{VENDOR_NAME}} page.</p>
         <div class="code"><strong id="code"></strong></div>
         <div class="code-actions">
           <button class="secondary" id="copy" type="button" aria-describedby="code">Copy code</button>
@@ -39,10 +46,25 @@
           </div>
         </div>
         <p id="copy-feedback" class="small" role="status" aria-live="polite" aria-atomic="true"></p>
-        <a class="primary" id="open-signin" role="link" target="_blank" rel="noreferrer noopener" aria-disabled="true" tabindex="-1" aria-describedby="destination copy-feedback">Open OpenAI sign-in <span aria-hidden="true">↗</span></a>
-        <p id="destination" class="url">https://auth.openai.com/codex/device</p>
+        <button class="secondary" id="manual-copy" type="button" hidden>I copied it manually</button>
+        <a class="primary" id="open-signin" role="link" target="_blank" rel="noreferrer noopener" aria-disabled="true" tabindex="-1" aria-describedby="destination copy-feedback">Open {{VENDOR_NAME}} sign-in <span aria-hidden="true">↗</span></a>
+        <p id="destination" class="url">{{DESTINATION}}</p>
         <p class="small">Opens a new tab. Opening the page alone does not approve access. Do not share your code.</p>
-        <div class="notice"><strong>Return to this tab</strong><p>After approving at OpenAI, return here. We’ll check automatically. Keep this tab open until saving and confirmation finish.</p></div>
+        <div class="notice"><strong>Return to this tab</strong><p>After approving at {{VENDOR_NAME}}, return here. We’ll check automatically. Keep this tab open until saving and confirmation finish.</p></div>
+      </div>
+      <div id="paste-instructions" hidden>
+        <p class="step-label"><strong>Step 1.</strong> Approve access on {{VENDOR_NAME}}</p>
+        <a class="primary" id="open-auth" role="link" target="_blank" rel="noreferrer noopener" aria-describedby="auth-destination">Open {{VENDOR_NAME}} sign-in <span aria-hidden="true">↗</span></a>
+        <p id="auth-destination" class="url">{{DESTINATION}}</p>
+        <p class="small">Opens a new tab. Opening the page alone does not approve access.</p>
+        <div class="paste-group">
+          <label class="step-label" for="auth-code"><strong>Step 2.</strong> Paste the code from {{VENDOR_NAME}}</label>
+          <p id="paste-hint" class="small">{{PASTE_HINT}}</p>
+          <input id="auth-code" class="code-input" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="done" placeholder="Paste code here" aria-describedby="paste-hint paste-feedback">
+          <p id="paste-feedback" class="small" role="status" aria-live="polite" aria-atomic="true"></p>
+          <button class="secondary full-width" id="submit-code" type="button">Submit code</button>
+        </div>
+        <div class="notice"><strong>Return to this tab</strong><p>Approve in the new tab, copy the displayed code, then paste it above. Keep this tab open until confirmation finishes.</p></div>
       </div>
       <div class="actions">
         <button class="primary" id="start" type="button" disabled hidden aria-describedby="disclosure">Start</button>
@@ -52,8 +74,8 @@
     <details class="learn-more">
       <summary>How access works</summary>
       <div>
-        <p><strong>Access.</strong> The operator controls how your Codex access and available usage are used.</p>
-        <p><strong>How to stop access?</strong> Manage connected access in your OpenAI account</p>
+        <p><strong>Access.</strong> The operator controls how your {{PROVIDER_NAME}} access and available usage are used.</p>
+        <p><strong>How to stop access?</strong> {{REVOKE_HINT}}</p>
         <p><strong>Who runs this?</strong> <span id="operator-name">{{OPERATOR_NAME}}</span>. For help, contact the person who shared this link.</p>
       </div>
     </details>
@@ -61,11 +83,11 @@
       <summary>How does sign-in work?</summary>
       <div>
         <p><strong>Review.</strong> Read the access terms and select Start.</p>
-        <p><strong>Approve.</strong> Copy the code and approve access on the displayed OpenAI destination.</p>
-        <p><strong>Return.</strong> Come back here while the service saves and confirms your connection. Confirmation means CPA accepted the credentials.</p>
+        <p><strong>Approve.</strong> {{HOW_APPROVE}}</p>
+        <p><strong>Confirm.</strong> Stay on this tab while the service saves and confirms your connection. Confirmation means CPA accepted the credentials.</p>
       </div>
     </details>
-    <footer>Independently operated. Not affiliated with OpenAI.</footer>
+    <footer>Independently operated. Not affiliated with {{LEGAL_VENDOR}}.</footer>
     <noscript><p class="error">JavaScript is required. Enable it in a supported browser to continue. No sign-in has been started here.</p></noscript>
   </article>
 </main>

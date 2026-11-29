@@ -5,13 +5,13 @@ import vm from 'node:vm';
 const source=readFileSync(new URL('./web/app.js',import.meta.url),'utf8');
 const html=readFileSync(new URL('./web/index.html',import.meta.url),'utf8');
 const settle=()=>new Promise(resolve=>setImmediate(resolve));
-function browser({supported=false,reply,writeText}={}) {
+function browser({supported=false,reply,writeText,dataset={}}={}) {
  const elements=new Map(), calls=[], clipboard=[];
  const listeners = {};
  const document={hidden:false,addEventListener(name,fn){listeners[name]=fn;},getElementById(id){
   if(!elements.has(id)) {
    const attributes=new Map(); let content='';
-   elements.set(id, {dataset:{}, style:{}, hidden:false, writes:0,
+   elements.set(id, {dataset:id==='card'?{...dataset}:{}, style:{}, hidden:false, writes:0, value:'',
     get textContent(){return content;}, set textContent(value){this.writes++;content=value;},
     setAttribute(name,value){attributes.set(name,value);},removeAttribute(name){attributes.delete(name);},getAttribute(name){return attributes.get(name)??null;},
     focus(){document.activeElement=this;},closest(){return null;}
@@ -19,9 +19,10 @@ function browser({supported=false,reply,writeText}={}) {
   }
   return elements.get(id);
  }};
- const context=vm.createContext({document, navigator:supported?{locks:{request:async(_name,fn)=>fn()},clipboard:{writeText:async text=>{clipboard.push(text);if(writeText)await writeText(text);}}}:{}, AbortSignal, setTimeout, setInterval(){}, fetch:async(url,options)=>{
-  const data=JSON.parse(options.body); calls.push({url,options,data});
-  const response=reply?await reply(url,data):{device_auth_id:'id',user_code:'code'};
+ const crypto={getRandomValues(buf){for(let i=0;i<buf.length;i++)buf[i]=i+1;return buf;}};
+ const context=vm.createContext({document, crypto, URL, URLSearchParams, navigator:supported?{locks:{request:async(_name,fn)=>fn()},clipboard:{writeText:async text=>{clipboard.push(text);if(writeText)await writeText(text);}}}:{}, AbortSignal, setTimeout, setInterval(){}, fetch:async(url,options)=>{
+  let data=options.body; try{data=JSON.parse(options.body);}catch{} calls.push({url,options,data});
+  const response=reply?await reply(url,data,options):{device_auth_id:'id',user_code:'code'};
   return {ok:!response.error,status:response.httpStatus || (response.error?409:200),json:async()=>response,clone(){return this;},headers:{get(){return response.retryAfter || null;}}};
  }});
  vm.runInContext(source,context);
@@ -144,10 +145,10 @@ test('explicit authorization, progressive disclosure and exact stopping-access t
  assert.match(html,/<details class="learn-more">\s*<summary>How access works<\/summary>/);
  assert.doesNotMatch(html,/<details[^>]*\sopen[\s>]/);
  assert.doesNotMatch(html,/stores and refreshes credentials|never enter your OpenAI password here|until you revoke it|Only continue if you trust|it does not test actual Codex requests/);
- assert.match(html,/<h1 id="title">Connect Codex<\/h1>/);
+ assert.match(html,/<h1 id="title">Connect \{\{PROVIDER_NAME\}\}<\/h1>/);
  assert.doesNotMatch(html,/<p class="kicker">|<p class="operator">/);
- assert.match(html,/operator controls how your Codex access/);
- assert.match(html,/<p><strong>How to stop access\?<\/strong> Manage connected access in your OpenAI account<\/p>/);
+ assert.match(html,/operator controls how your \{\{PROVIDER_NAME\}\} access/);
+ assert.match(html,/<p><strong>How to stop access\?<\/strong> \{\{REVOKE_HINT\}\}<\/p>/);
  assert.doesNotMatch(html,/security settings|removing.*stored|promise of revocation|Ask the operator about/);
  assert.match(html,/Opening the page alone does not approve access/);
  assert.match(html,/aria-live="polite"/);
@@ -342,4 +343,66 @@ test('state-specific actions require review after terminal reset',async()=>{
   assert.equal(b.elements.get('resume').hidden,true);
   assert.equal(b.calls.some(c=>c.url==='/start'),false);
  }
+});
+test('pkce-paste provider opens hosted auth URL and submits pasted code',async()=>{
+ const b=browser({
+  supported:true,
+  dataset:{provider:'claude',mode:'pkce-paste',apiBase:'/claude',providerName:'Claude Code',vendor:'Anthropic',destination:'https://claude.ai/oauth/authorize'},
+  reply:(url,data)=>{
+   if(url==='/claude/session') return {status:'idle',csrf:'cl-csrf'};
+   if(url==='/claude/start') return {status:'waiting',csrf:'cl-csrf',auth_url:'https://claude.ai/oauth/authorize?state=abc',destination:'https://claude.ai/oauth/authorize'};
+   if(url==='/claude/approved') {
+    if(data.AuthorizationCode==='bad') return {httpStatus:400,error:{code:'invalid_code',message:'Invalid code.'}};
+    return {status:'saving',csrf:'cl-csrf'};
+   }
+   throw new Error('unexpected '+url);
+  }
+ });
+ await settle();
+ await b.elements.get('start').onclick();
+ assert.equal(b.elements.get('paste-instructions').hidden,false);
+ assert.equal(b.elements.get('instructions').hidden,true);
+ assert.equal(b.elements.get('open-auth').getAttribute('href'),'https://claude.ai/oauth/authorize?state=abc');
+ b.document.getElementById('auth-code').value='https://platform.claude.com/oauth/code/callback';
+ await b.elements.get('submit-code').onclick();
+ assert.match(b.elements.get('paste-feedback').textContent,/not the webpage URL/);
+ assert.equal(b.elements.get('auth-code').getAttribute('aria-invalid'),'true');
+ b.document.getElementById('auth-code').value='bad';
+ await b.elements.get('submit-code').onclick();
+ assert.match(b.elements.get('paste-feedback').textContent,/Invalid code\./);
+ assert.equal(b.elements.get('paste-instructions').hidden,false);
+ b.document.getElementById('auth-code').value='good#abc';
+ await b.elements.get('submit-code').onclick();
+ assert.equal(b.elements.get('task').dataset.state,'saving');
+ assert.equal(b.elements.get('paste-instructions').hidden,true);
+});
+test('kimi device-hybrid creates device code in browser, unlocks prefilled link, and delegates poll to Go',async()=>{
+ const b=browser({
+  supported:true,
+  dataset:{provider:'kimi',mode:'device-hybrid',apiBase:'/kimi',providerName:'Kimi Code',vendor:'Kimi',destination:'https://auth.kimi.com'},
+  reply:(url)=>{
+   if(url==='/kimi/session') return {status:'idle',csrf:'km-csrf'};
+   if(url==='/kimi/start') return {status:'creating',csrf:'km-csrf',lease:'km-lease'};
+   if(url==='https://auth.kimi.com/api/oauth/device_authorization') return {device_code:'dev123',user_code:'KIMI-99',verification_uri_complete:'https://auth.kimi.com/device?code=KIMI-99',interval:5};
+   if(url==='/kimi/created') return {status:'waiting',csrf:'km-csrf',user_code:'KIMI-99',auth_url:'https://auth.kimi.com/device?code=KIMI-99',until:new Date(Date.now()-1000).toISOString(),interval:5};
+   if(url==='/kimi/status') return {status:'waiting',csrf:'km-csrf',user_code:'KIMI-99',auth_url:'https://auth.kimi.com/device?code=KIMI-99',until:new Date(Date.now()-1000).toISOString(),interval:5};
+   if(url==='/kimi/poll') return {status:'saving',csrf:'km-csrf'};
+   throw new Error('unexpected '+url);
+  }
+ });
+ await settle();
+ await b.elements.get('start').onclick();
+ const kimiCall=b.calls.find(c=>c.url==='https://auth.kimi.com/api/oauth/device_authorization');
+ assert.ok(kimiCall);
+ assert.equal(kimiCall.options.credentials,'omit');
+ assert.ok(kimiCall.options.headers['X-Msh-Device-Id']);
+ const createdCall=b.calls.find(c=>c.url==='/kimi/created');
+ assert.equal(createdCall.data.ID,'dev123');
+ assert.equal(createdCall.data.VerificationURL,'https://auth.kimi.com/device?code=KIMI-99');
+ assert.ok(createdCall.data.DeviceID);
+ assert.equal(b.elements.get('open-signin').getAttribute('aria-disabled'),'false');
+ assert.equal(b.elements.get('destination').textContent,'https://auth.kimi.com/device');
+ await b.run('tick()');
+ assert.equal(b.calls.at(-1).url,'/kimi/poll');
+ assert.equal(b.elements.get('task').dataset.state,'saving');
 });
