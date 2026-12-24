@@ -12,6 +12,9 @@ import (
 func TestPendingRetentionAndOwnership(t *testing.T) {
 	d := &Device{Dir: t.TempDir()}
 	os.Chmod(d.Dir, 0700)
+	if err := d.prepare(); err != nil {
+		t.Fatal(err)
+	}
 	now := time.Now()
 	owner := pendingOwner(nonce())
 	other := pendingOwner(nonce())
@@ -117,8 +120,14 @@ func TestBlockedRetryDoesNotAccumulateOrUpload(t *testing.T) {
 		}
 	}
 	entries, err := os.ReadDir(a.device.Dir)
-	if err != nil || len(entries) != 1 || entries[0].Name() != name || calls != 0 {
-		t.Fatalf("retry accumulated or contacted CPA: %v %d", entries, calls)
+	var pending []string
+	for _, e := range entries {
+		if e.Name() != stateDirMarker {
+			pending = append(pending, e.Name())
+		}
+	}
+	if err != nil || len(pending) != 1 || pending[0] != name || calls != 0 {
+		t.Fatalf("retry accumulated or contacted CPA: %v %d", pending, calls)
 	}
 }
 func TestTerminalReset(t *testing.T) {

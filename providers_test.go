@@ -160,8 +160,10 @@ func TestClaudeEnrollmentFlow(t *testing.T) {
 		t.Fatalf("unexpected uploaded claude credential: %+v", uploaded)
 	}
 	entries, _ := os.ReadDir(a.device.Dir)
-	if len(entries) != 0 {
-		t.Fatalf("pending file not cleaned after adoption: %v", entries)
+	for _, e := range entries {
+		if e.Name() != stateDirMarker {
+			t.Fatalf("pending file not cleaned after adoption: %v", entries)
+		}
 	}
 }
 
@@ -409,10 +411,17 @@ func TestIdleSessionFloodEvictsIdleAndProtectsVisitors(t *testing.T) {
 
 func TestKimiDuplicateUsesVerifiedAccountIdentity(t *testing.T) {
 	jwtPayload := "eyJzdWIiOiJraW1pLXVzZXItNDIifQ" // {"sub":"kimi-user-42"}
-	id1 := kimiAccountID("hdr."+jwtPayload+".sig1", "refresh-1")
-	id2 := kimiAccountID("hdr."+jwtPayload+".sig2", "refresh-2")
+	id1 := kimiAccountID("hdr." + jwtPayload + ".sig1")
+	id2 := kimiAccountID("hdr." + jwtPayload + ".sig2")
 	if id1 != "kimi-sub-kimi-user-42" || id1 != id2 {
 		t.Fatalf("expected stable kimi sub identity, got %q and %q", id1, id2)
+	}
+	if kimiAccountID("opaque-non-jwt-token") != "" {
+		t.Fatal("opaque non-JWT kimi token must not fabricate a rotating account ID")
+	}
+	// Case-sensitive opaque Kimi subjects must produce distinct tags.
+	if enrollmentTag("kimi", "kimi-sub-AbC") == enrollmentTag("kimi", "kimi-sub-abc") {
+		t.Fatal("case-sensitive Kimi subjects collided")
 	}
 	tag := enrollmentTag("kimi", id1)
 	// Real CPA v8.0.63 inventory omits account_id and device_id, exposing note.
@@ -420,7 +429,17 @@ func TestKimiDuplicateUsesVerifiedAccountIdentity(t *testing.T) {
 	if !sameCredential("kimi", id2, "", enrollmentTag("kimi", id2), cred) {
 		t.Fatal("same kimi account with different device_id was not detected as duplicate via CPA note tag")
 	}
-	// Legacy inventory fixture with account_id also still matches.
+	// Truncated/malformed tag prefix or client-generated device_id must NOT satisfy identity checks.
+	for _, bad := range []enrollmentCredential{
+		{credentialIdentity: credentialIdentity{Type: "kimi", Note: "cpa-enroll:v1:"}},
+		{credentialIdentity: credentialIdentity{Type: "kimi", Note: "cpa-enroll:v1:deadbeef"}},
+		{credentialIdentity: credentialIdentity{Type: "kimi", DeviceID: "client-device-123"}},
+	} {
+		if hasInventoryIdentity("kimi", bad) {
+			t.Fatalf("accepted invalid kimi inventory identity: %+v", bad)
+		}
+	}
+	// Legacy inventory fixture with kimi-sub account_id still matches.
 	legacy := enrollmentCredential{credentialIdentity: credentialIdentity{Type: "kimi", Account: id1, DeviceID: "old-device"}}
 	if !sameCredential("kimi", id2, "", "", legacy) {
 		t.Fatal("same kimi account with legacy account_id was not detected as duplicate")
@@ -482,7 +501,31 @@ func TestPendingAndUploadFilenamesAreIsolated(t *testing.T) {
 	if err := a.device.checkPendingFor("kimi", "", "kimi-sub-1", "", enrollmentTag("kimi", "kimi-sub-1")); err != nil {
 		t.Fatalf("corrupt claude pending file blocked kimi: %v", err)
 	}
-	// Shared directory guard: legacy .json pending files must not be deleted when uploaded CPA files coexist.
+	// Shared directory guard: unmarked legacy directory with existing .json files
+	// must NOT get stateDirMarker on prepare() and must refuse legacy .json cleanup.
+	unmarkedDir := filepath.Join(t.TempDir(), "legacy-cpa-auth")
+	if err := os.MkdirAll(unmarkedDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	legacyInCPA := "codex-device-" + nonce() + ".json"
+	if err := os.WriteFile(filepath.Join(unmarkedDir, legacyInCPA), []byte(`{"type":"codex"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(filepath.Join(unmarkedDir, legacyInCPA), old, old)
+	dLegacy := newDevice(unmarkedDir)
+	if err := dLegacy.prepare(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(unmarkedDir, stateDirMarker)); !os.IsNotExist(err) {
+		t.Fatal("prepare() wrote isolation marker into pre-populated legacy .json directory")
+	}
+	if err := dLegacy.cleanupPending(time.Now(), ""); err == nil {
+		t.Fatal("expected unmarked directory guard error for legacy .json file")
+	}
+	if _, err := os.Stat(filepath.Join(unmarkedDir, legacyInCPA)); err != nil {
+		t.Fatalf("unmarked legacy directory deleted .json file: %v", err)
+	}
+	// Shared directory guard: even a marked dir refuses legacy .json cleanup if uploaded CPA files appear.
 	legacyCodex := "codex-device-" + nonce() + ".json"
 	if err := os.WriteFile(filepath.Join(a.device.Dir, legacyCodex), []byte(`{"type":"codex"}`), 0600); err != nil {
 		t.Fatal(err)

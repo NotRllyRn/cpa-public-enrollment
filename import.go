@@ -2,9 +2,7 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"log"
 	"net/url"
@@ -103,6 +101,10 @@ func (a *app) commitCredential(ctx context.Context, s *flow, cred enrolledCreden
 		return
 	}
 	for _, c := range files {
+		if c.Path != "" && sameDirectory(filepath.Dir(c.Path), a.device.Dir) {
+			a.fail(s, "operator-review", "Verifying storage isolation failed", diagnostic("state_dir overlaps CPA's credential directory; configure a dedicated private state_dir"))
+			return
+		}
 		if sameCredential(p.ID, cred.Account, cred.MatchEmail, cred.Tag, c) || c.Name == uploadName || c.ID == uploadName {
 			a.state(s, "duplicate")
 			return
@@ -142,6 +144,18 @@ func (a *app) commitCredential(ctx context.Context, s *flow, cred enrolledCreden
 	}
 }
 
+func sameDirectory(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	ia, errA := os.Stat(a)
+	ib, errB := os.Stat(b)
+	if errA == nil && errB == nil {
+		return os.SameFile(ia, ib)
+	}
+	return filepath.Clean(a) == filepath.Clean(b)
+}
+
 func adoptedCredentialMatches(provider, uploadName string, cred enrolledCredential, c enrollmentCredential) bool {
 	if c.Name != uploadName || c.Source != "file" || !c.Adopted || !c.matchesProvider(provider) {
 		return false
@@ -149,10 +163,11 @@ func adoptedCredentialMatches(provider, uploadName string, cred enrolledCredenti
 	if provider == "codex" {
 		return sameMember(c.account(), c.Email, cred.Account, cred.MatchEmail)
 	}
-	if cred.Tag != "" && c.Note != "" && !strings.Contains(c.Note, cred.Tag) {
+	noteTag := extractEnrollmentTag(c.Note)
+	if cred.Tag != "" && noteTag != "" && noteTag != cred.Tag {
 		return false
 	}
-	tagMatch := cred.Tag != "" && strings.Contains(c.Note, cred.Tag)
+	tagMatch := cred.Tag != "" && noteTag == cred.Tag
 	switch provider {
 	case "claude":
 		if cred.Account != "" && c.AccountUUID != "" && c.AccountUUID != cred.Account {
@@ -168,7 +183,7 @@ func adoptedCredentialMatches(provider, uploadName string, cred enrolledCredenti
 		if cred.Account != "" && c.Account != "" && c.Account != cred.Account {
 			return false
 		}
-		return tagMatch || (cred.Account != "" && c.Account == cred.Account)
+		return tagMatch || (strings.HasPrefix(cred.Account, "kimi-sub-") && c.Account == cred.Account)
 	case "devin":
 		if cred.Account != "" && c.UserID != "" && c.UserID != cred.Account {
 			return false
@@ -184,11 +199,10 @@ func adoptedCredentialMatches(provider, uploadName string, cred enrolledCredenti
 	}
 }
 
-// commitWithAdopt bounds total save lifetime (including waiting for a.adopt)
-// within 90s so queued saves cannot outlive the 105s native quiesce deadline.
-func (a *app) commitWithAdopt(s *flow, cred enrolledCredential) {
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-	defer cancel()
+// commitWithAdopt shares the caller's single 90s admission deadline across
+// lock acquisition, persistence, upload, and adoption so total lifetime stays
+// strictly within the 105s native quiesce budget.
+func (a *app) commitWithAdopt(ctx context.Context, s *flow, cred enrolledCredential) {
 	if !a.adopt.LockContext(ctx) {
 		a.fail(s, "operator-review", "Waiting to save credential failed", ctx.Err())
 		return
@@ -239,7 +253,7 @@ func (a *app) exchangeCodex(ctx context.Context, s *flow, code, verifier string)
 	if !ok {
 		return
 	}
-	a.commitWithAdopt(s, enrolledCredential{
+	a.commitWithAdopt(ctx, s, enrolledCredential{
 		Provider:    "codex",
 		Account:     t.Account,
 		MatchEmail:  t.Email,
@@ -330,15 +344,11 @@ func (a *app) exchangeClaude(ctx context.Context, s *flow, code, state, verifier
 			}
 		}
 	}
-	if email == "" && accountUUID == "" {
-		a.fail(s, "error", "Token exchange failed", diagnostic("response is missing Claude account identity"))
+	if accountUUID == "" {
+		a.fail(s, "operator-review", "Verifying Claude account identity failed", diagnostic("response is missing a stable Claude account UUID; duplicate checking is unsafe"))
 		return
 	}
-	idKey := accountUUID
-	if idKey == "" {
-		idKey = email
-	}
-	tag := enrollmentTag("claude", idKey)
+	tag := enrollmentTag("claude", accountUUID)
 	now := time.Now().UTC()
 	tok := claudeToken{
 		AccessToken:      resp.AccessToken,
@@ -353,7 +363,7 @@ func (a *app) exchangeClaude(ctx context.Context, s *flow, code, state, verifier
 		Type:             "claude",
 		Expired:          now.Add(time.Duration(resp.ExpiresIn) * time.Second).Format(time.RFC3339),
 	}
-	a.commitWithAdopt(s, enrolledCredential{
+	a.commitWithAdopt(ctx, s, enrolledCredential{
 		Provider:    "claude",
 		Account:     accountUUID,
 		MatchEmail:  email,
@@ -363,7 +373,7 @@ func (a *app) exchangeClaude(ctx context.Context, s *flow, code, state, verifier
 	})
 }
 
-func kimiAccountID(accessToken, refreshToken string) string {
+func kimiAccountID(accessToken string) string {
 	if parts := strings.Split(accessToken, "."); len(parts) == 3 {
 		if raw, err := base64.RawURLEncoding.DecodeString(parts[1]); err == nil {
 			var claims struct {
@@ -380,8 +390,7 @@ func kimiAccountID(accessToken, refreshToken string) string {
 			}
 		}
 	}
-	sum := sha256.Sum256([]byte(refreshToken))
-	return "kimi-tok-" + hex.EncodeToString(sum[:16])
+	return ""
 }
 
 type kimiPollResult struct {
@@ -442,7 +451,10 @@ func (d *Device) pollKimiOnce(ctx context.Context, deviceCode, deviceID string) 
 		if resp.ExpiresIn > 0 && resp.ExpiresIn <= 31536000 {
 			expired = time.Now().UTC().Add(time.Duration(resp.ExpiresIn) * time.Second).Format(time.RFC3339)
 		}
-		acctID := kimiAccountID(resp.AccessToken, resp.RefreshToken)
+		acctID := kimiAccountID(resp.AccessToken)
+		if acctID == "" {
+			return kimiPollResult{}, diagnostic("Kimi token did not include a verifiable account identifier; duplicate checking is unsafe")
+		}
 		return kimiPollResult{Token: &kimiToken{
 			AccessToken:  resp.AccessToken,
 			RefreshToken: resp.RefreshToken,
@@ -497,15 +509,11 @@ func (a *app) exchangeDevin(ctx context.Context, s *flow, code, verifier string)
 	}
 	userID := strings.TrimSpace(self.UserID)
 	userName := strings.TrimSpace(self.UserName)
-	if userID == "" && userName == "" {
-		a.fail(s, "operator-review", "Verifying Devin account identity failed", diagnostic("Devin profile lookup did not return an account identity; duplicate checking is unsafe"))
+	if userID == "" {
+		a.fail(s, "operator-review", "Verifying Devin account identity failed", diagnostic("Devin profile lookup did not return a stable user ID; duplicate checking is unsafe"))
 		return
 	}
-	idKey := userID
-	if idKey == "" {
-		idKey = userName
-	}
-	tag := enrollmentTag("devin", idKey)
+	tag := enrollmentTag("devin", userID)
 	tok := devinToken{
 		Type:         "devin",
 		APIKey:       sessionToken,
@@ -517,7 +525,7 @@ func (a *app) exchangeDevin(ctx context.Context, s *flow, code, verifier string)
 		BaseURL:      devinServerBaseURL,
 		AuthKind:     "oauth",
 	}
-	a.commitWithAdopt(s, enrolledCredential{
+	a.commitWithAdopt(ctx, s, enrolledCredential{
 		Provider:    "devin",
 		Account:     userID,
 		MatchEmail:  userName,

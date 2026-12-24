@@ -62,12 +62,18 @@ func TestImportAdoption(t *testing.T) {
 			a.adopt.Lock()
 			a.save(s, "approval", "proof")
 			entries, _ := os.ReadDir(a.device.Dir)
-			if duplicate {
-				if posts != 0 || s.Status != "duplicate" || len(entries) != 1 {
-					t.Fatalf("duplicate: %d %s %d", posts, s.Status, len(entries))
+			pendingCount := 0
+			for _, e := range entries {
+				if e.Name() != stateDirMarker {
+					pendingCount++
 				}
-			} else if posts != 1 || s.Status != "complete" || len(entries) != 0 {
-				t.Fatalf("adoption: %d %s %d", posts, s.Status, len(entries))
+			}
+			if duplicate {
+				if posts != 0 || s.Status != "duplicate" || pendingCount != 1 {
+					t.Fatalf("duplicate: %d %s %d", posts, s.Status, pendingCount)
+				}
+			} else if posts != 1 || s.Status != "complete" || pendingCount != 0 {
+				t.Fatalf("adoption: %d %s %d", posts, s.Status, pendingCount)
 			}
 		})
 	}

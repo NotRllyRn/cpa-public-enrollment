@@ -410,8 +410,8 @@ func (a *app) serveStatic(w http.ResponseWriter, r *http.Request) {
 }
 
 // launchExchange runs an upstream token exchange and serialized adoption under a
-// bounded slot (held through adoption so queued saves cannot grow unboundedly).
-// Caller holds a.mu.
+// single 90s admission deadline (staying within the 105s native quiesce budget)
+// and a bounded slot held through adoption. Caller holds a.mu.
 func (a *app) launchExchange(s *flow, releaseSlot func(), fn func(context.Context)) {
 	s.Status = "saving"
 	s.clearTransient()
@@ -419,7 +419,7 @@ func (a *app) launchExchange(s *flow, releaseSlot func(), fn func(context.Contex
 	go func() {
 		defer a.finishWork()
 		defer releaseSlot()
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 		defer cancel()
 		fn(ctx)
 	}()
@@ -451,16 +451,18 @@ func (a *app) handleKimiPoll(w http.ResponseWriter, _ *http.Request, s *flow, no
 	a.trackWork()
 	a.mu.Unlock()
 
-	// Detached bounded context so a tab reload or disconnect cannot abort an
-	// already-started token check and drop an approved credential.
-	pollCtx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
+	// Single 90s admission budget covering both the 7s upstream poll and any
+	// subsequent CPA adoption, so total duration stays inside 105s native quiesce.
+	saveCtx, cancelSave := context.WithTimeout(context.Background(), 90*time.Second)
+	pollCtx, cancelPoll := context.WithTimeout(saveCtx, 7*time.Second)
 	res, err := a.device.pollKimiOnce(pollCtx, deviceCode, deviceID)
-	cancel()
+	cancelPoll()
 
 	a.mu.Lock()
 	s.Polling = false
 	after := time.Now()
 	finishPoll := func(status, message string, notify bool) {
+		cancelSave()
 		if status != "" {
 			s.Status = status
 			s.Message = message
@@ -480,6 +482,7 @@ func (a *app) handleKimiPoll(w http.ResponseWriter, _ *http.Request, s *flow, no
 		respond(w, out)
 	}
 	if s.Status != "waiting" || s.Lease != lease {
+		cancelSave()
 		out := snapshotFlow(s, after, false)
 		a.mu.Unlock()
 		releaseSlot()
@@ -492,14 +495,15 @@ func (a *app) handleKimiPoll(w http.ResponseWriter, _ *http.Request, s *flow, no
 		return
 	}
 	if res.Token != nil {
-		// Approval succeeded; keep poll slot and tracked work through adoption.
+		// Approval succeeded; keep poll slot, shared 90s deadline, and tracked work through adoption.
 		s.Status = "saving"
 		s.clearTransient()
 		tok := res.Token
 		go func() {
+			defer cancelSave()
 			defer a.finishWork()
 			defer releaseSlot()
-			a.commitWithAdopt(s, enrolledCredential{
+			a.commitWithAdopt(saveCtx, s, enrolledCredential{
 				Provider:    "kimi",
 				Account:     tok.AccountID,
 				MatchEmail:  "",

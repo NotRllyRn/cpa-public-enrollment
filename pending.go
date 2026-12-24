@@ -11,6 +11,7 @@ import (
 )
 
 const pendingTTL = 10 * time.Minute
+const stateDirMarker = ".cpa-public-enrollment-state"
 
 func pendingOwner(cookie string) string {
 	sum := sha256.Sum256([]byte(cookie))
@@ -96,13 +97,20 @@ func (d *Device) cleanupPendingPrefix(now time.Time, owner, filePrefix string) e
 	if err != nil {
 		return err
 	}
-	// Guard against state_dir overlapping CPA's auth directory: if uploaded CPA
-	// files are present here, never delete legacy .json records automatically.
-	sharedWithCPA := false
-	for _, e := range entries {
-		if uploadedCredentialName(e.Name()) {
-			sharedWithCPA = true
-			break
+	// Require positive directory isolation (stateDirMarker written on a clean
+	// state_dir and no uploaded CPA files present) before deleting legacy .json
+	// pending files, so pointing state_dir at a legacy CPA auth dir can never
+	// delete adopted credentials. New .pending files are always safe to clean.
+	isolatedForLegacy := false
+	if mi, err := os.Lstat(filepath.Join(d.Dir, stateDirMarker)); err == nil && mi.Mode().IsRegular() {
+		isolatedForLegacy = true
+	}
+	if isolatedForLegacy {
+		for _, e := range entries {
+			if uploadedCredentialName(e.Name()) {
+				isolatedForLegacy = false
+				break
+			}
 		}
 	}
 	var firstErr error
@@ -119,8 +127,8 @@ func (d *Device) cleanupPendingPrefix(now time.Time, owner, filePrefix string) e
 		if filePrefix != "" && prefix != filePrefix+"-" {
 			continue
 		}
-		if sharedWithCPA && strings.HasSuffix(e.Name(), ".json") {
-			recordErr(diagnostic("state_dir appears to share CPA's auth directory; refusing to delete legacy .json file"))
+		if !isolatedForLegacy && strings.HasSuffix(e.Name(), ".json") {
+			recordErr(diagnostic("state_dir is not marked as isolated from CPA's auth directory; refusing to delete legacy .json file"))
 			continue
 		}
 		info, err := os.Lstat(filepath.Join(d.Dir, e.Name()))

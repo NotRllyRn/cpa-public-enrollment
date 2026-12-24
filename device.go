@@ -219,22 +219,57 @@ type credentialIdentity struct {
 	Note        string `json:"note"`
 }
 
+const enrollmentTagPrefix = "cpa-enroll:v1:"
+
 // enrollmentTag produces a deterministic, privacy-preserving marker stored in
 // CPA's inventory-visible "note" field so duplicate detection and adoption
 // checks remain accurate when CPA v8 omits provider-specific ID fields.
+// Case is preserved so case-sensitive opaque provider IDs cannot collide.
 func enrollmentTag(provider, identity string) string {
-	id := strings.ToLower(strings.TrimSpace(identity))
+	id := strings.TrimSpace(identity)
 	if provider == "" || id == "" {
 		return ""
 	}
 	sum := sha256.Sum256([]byte(provider + "\x00" + id))
-	return "cpa-enroll:v1:" + hex.EncodeToString(sum[:16])
+	return enrollmentTagPrefix + hex.EncodeToString(sum[:16])
+}
+
+func isLowerHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// extractEnrollmentTag returns the complete validated cpa-enroll:v1:<32-hex> tag
+// from note, or "" if absent or malformed.
+func extractEnrollmentTag(note string) string {
+	idx := strings.Index(note, enrollmentTagPrefix)
+	if idx < 0 {
+		return ""
+	}
+	start := idx + len(enrollmentTagPrefix)
+	if len(note) < start+32 {
+		return ""
+	}
+	hexPart := note[start : start+32]
+	if !isLowerHex(hexPart) {
+		return ""
+	}
+	if len(note) > start+32 && isLowerHex(note[start+32:start+33]) {
+		return ""
+	}
+	return enrollmentTagPrefix + hexPart
 }
 
 // CPA v8 runtime inventory, not a token verification result.
 type enrollmentCredential struct {
 	Name    string `json:"name"`
 	ID      string `json:"id"`
+	Path    string `json:"path"`
 	Source  string `json:"source"`
 	Adopted bool   `json:"adopted"`
 	credentialIdentity
@@ -276,10 +311,6 @@ func (c enrollmentCredential) account() string {
 	return c.Claims.Auth.Account
 }
 
-func hasEnrollmentTag(note string) bool {
-	return strings.Contains(note, "cpa-enroll:v1:")
-}
-
 func nonGenericLabel(provider, label string) string {
 	l := strings.TrimSpace(label)
 	if l == "" || strings.EqualFold(l, provider) {
@@ -293,11 +324,11 @@ func hasInventoryIdentity(provider string, c enrollmentCredential) bool {
 	case "codex":
 		return c.account() != "" && strings.TrimSpace(c.Email) != ""
 	case "claude":
-		return hasEnrollmentTag(c.Note) || c.AccountUUID != "" || strings.TrimSpace(c.Email) != "" || nonGenericLabel("claude", c.Label) != ""
+		return extractEnrollmentTag(c.Note) != "" || c.AccountUUID != "" || strings.TrimSpace(c.Email) != "" || nonGenericLabel("claude", c.Label) != ""
 	case "kimi":
-		return hasEnrollmentTag(c.Note) || c.Account != "" || c.DeviceID != ""
+		return extractEnrollmentTag(c.Note) != "" || strings.HasPrefix(c.Account, "kimi-sub-")
 	case "devin":
-		return hasEnrollmentTag(c.Note) || c.UserID != "" || strings.TrimSpace(c.UserName) != "" || nonGenericLabel("devin", c.Label) != ""
+		return extractEnrollmentTag(c.Note) != "" || c.UserID != "" || strings.TrimSpace(c.UserName) != "" || nonGenericLabel("devin", c.Label) != ""
 	default:
 		return true
 	}
@@ -307,9 +338,9 @@ func sameCredential(provider, account, email, tag string, c enrollmentCredential
 	if !c.matchesProvider(provider) {
 		return false
 	}
-	// When both records carry enrollment tags, the tag is authoritative.
-	if tag != "" && hasEnrollmentTag(c.Note) {
-		return strings.Contains(c.Note, tag)
+	// When both records carry validated enrollment tags, the tag is authoritative.
+	if noteTag := extractEnrollmentTag(c.Note); tag != "" && noteTag != "" {
+		return noteTag == tag
 	}
 	switch provider {
 	case "claude":
@@ -326,7 +357,7 @@ func sameCredential(provider, account, email, tag string, c enrollmentCredential
 		}
 		return false
 	case "kimi":
-		return account != "" && (account == c.Account || account == c.DeviceID)
+		return strings.HasPrefix(account, "kimi-sub-") && account == c.Account
 	case "devin":
 		if account != "" && c.UserID != "" {
 			return account == c.UserID
@@ -367,6 +398,28 @@ func (d *Device) prepare() error {
 	removeErr := os.Remove(name)
 	if err != nil || closeErr != nil || removeErr != nil {
 		return errDevice
+	}
+	// Mark an empty (or already-owned) directory as dedicated enrollment state so
+	// legacy .json pending cleanup never deletes credentials from an overlapping
+	// CPA auth directory.
+	marker := filepath.Join(d.Dir, stateDirMarker)
+	if _, err := os.Lstat(marker); os.IsNotExist(err) {
+		entries, err := os.ReadDir(d.Dir)
+		if err != nil {
+			return errDevice
+		}
+		hasForeignJSON := false
+		for _, e := range entries {
+			if strings.HasSuffix(strings.ToLower(e.Name()), ".json") {
+				hasForeignJSON = true
+				break
+			}
+		}
+		if !hasForeignJSON {
+			if err := os.WriteFile(marker, []byte("cpa-public-enrollment\n"), 0600); err != nil {
+				return errDevice
+			}
+		}
 	}
 	return nil
 }
@@ -435,7 +488,7 @@ func (d *Device) checkPendingFor(provider, name, account, email, tag string) err
 	wantPrefix := providerOrDefault(provider).FilePrefix + "-"
 	for _, entry := range entries {
 		en := entry.Name()
-		if en == name || strings.HasPrefix(en, ".probe-") || uploadedCredentialName(en) {
+		if en == name || en == stateDirMarker || strings.HasPrefix(en, ".probe-") || uploadedCredentialName(en) {
 			continue
 		}
 		if pfx, ok := pendingPrefix(en); ok {
