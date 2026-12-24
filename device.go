@@ -50,16 +50,17 @@ func parseRetryAfter(h http.Header, now time.Time) int {
 	if raw == "" {
 		return 0
 	}
+	const maxRetryAfter = 86400
 	if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
-		if secs > 600 {
-			return 600
+		if secs > maxRetryAfter {
+			return maxRetryAfter
 		}
 		return secs
 	}
 	if at, err := http.ParseTime(raw); err == nil {
 		if secs := int(at.Sub(now).Seconds() + 0.999); secs > 0 {
-			if secs > 600 {
-				return 600
+			if secs > maxRetryAfter {
+				return maxRetryAfter
 			}
 			return secs
 		}
@@ -294,8 +295,11 @@ func (c credentialIdentity) kind() string {
 }
 
 func (c credentialIdentity) matchesProvider(provider string) bool {
-	k := c.kind()
+	k := strings.ToLower(strings.TrimSpace(c.kind()))
 	if k == provider {
+		return true
+	}
+	if provider == "kimi" && k == "kimi.com" {
 		return true
 	}
 	return provider == "codex" && k == ""
@@ -355,7 +359,12 @@ func comparableInventoryIdentity(provider, account, email, tag string, c enrollm
 		if account != "" && c.UserID != "" {
 			return true
 		}
-		return strings.TrimSpace(email) != "" && (strings.TrimSpace(c.UserName) != "" || nonGenericLabel("devin", c.Label) != "")
+		if strings.TrimSpace(email) != "" && strings.TrimSpace(c.UserName) != "" {
+			return true
+		}
+		// Untagged label-only Devin records may store an email rather than user_name;
+		// only treat them as comparable when they positively match this username.
+		return sameCredential("devin", account, email, tag, c)
 	default:
 		return true
 	}
@@ -491,6 +500,7 @@ func (d *Device) checkPendingFor(provider, name, account, email, tag string) err
 		return diagnostic("could not list pending credentials: " + safeReason(err))
 	}
 	wantPrefix := providerOrDefault(provider).FilePrefix + "-"
+	now := time.Now()
 	for _, entry := range entries {
 		en := entry.Name()
 		if en == name || strings.HasPrefix(en, ".probe-") || uploadedCredentialName(en) {
@@ -520,6 +530,11 @@ func (d *Device) checkPendingFor(provider, name, account, email, tag string) err
 		if !info.Mode().IsRegular() {
 			return diagnostic("unexpected non-regular file in pending credentials; duplicate checking is unsafe")
 		}
+		// Legacy .json pending files are never auto-deleted (for storage-overlap
+		// safety), so stop blocking on them once their 10-minute pending window passes.
+		if strings.HasSuffix(en, ".json") && !now.Before(info.ModTime().Add(pendingTTL)) {
+			continue
+		}
 		f, err := os.Open(fullPath)
 		if os.IsNotExist(err) {
 			continue // A successful reconciliation may remove a pending file.
@@ -534,14 +549,13 @@ func (d *Device) checkPendingFor(provider, name, account, email, tag string) err
 			return diagnostic("an existing pending credential has unreadable or incomplete member identity; duplicate checking is unsafe")
 		}
 		cred := enrollmentCredential{credentialIdentity: id}
-		recProvider := cred.kind()
-		if recProvider == "" {
-			recProvider = "codex"
-		}
-		if recProvider != provider {
+		if !cred.matchesProvider(provider) {
 			continue
 		}
 		if provider == "codex" && (cred.account() == "" || strings.TrimSpace(cred.Email) == "") {
+			return diagnostic("an existing pending credential has unreadable or incomplete member identity; duplicate checking is unsafe")
+		}
+		if !comparableInventoryIdentity(provider, account, email, tag, cred) {
 			return diagnostic("an existing pending credential has unreadable or incomplete member identity; duplicate checking is unsafe")
 		}
 		if sameCredential(provider, account, email, tag, cred) {

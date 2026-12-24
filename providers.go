@@ -252,8 +252,43 @@ func validateHostPort(host string, forbidPort int) error {
 		if addr.Is6() && portStr == "" && (!strings.HasPrefix(host, "[") || !strings.HasSuffix(host, "]")) {
 			return diagnostic("invalid IPv6 host")
 		}
+	} else {
+		// Reject shorthand/numeric IPv4 forms (e.g. 127.1, 0177.0.0.1, 2130706433)
+		// that browsers canonicalize differently from Go's url.Parse.
+		trimmed := strings.TrimSuffix(hostname, ".")
+		lastLabel := trimmed
+		if dot := strings.LastIndexByte(trimmed, '.'); dot >= 0 {
+			lastLabel = trimmed[dot+1:]
+		}
+		if isNumericLabel(lastLabel) {
+			return diagnostic("noncanonical numeric IP host")
+		}
 	}
 	return nil
+}
+
+func isNumericLabel(s string) bool {
+	if s == "" {
+		return false
+	}
+	if strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X") {
+		if len(s) == 2 {
+			return false
+		}
+		for i := 2; i < len(s); i++ {
+			c := s[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				return false
+			}
+		}
+		return true
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func validatePublicOrigin(raw string) error {

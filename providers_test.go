@@ -525,10 +525,34 @@ func TestIncomparableLegacyInventoryFailsClosedAndUUIDMatchesClaude(t *testing.T
 	if !sameCredential("claude", "uuid-1", "", enrollmentTag("claude", "uuid-1"), uuidClaude) {
 		t.Fatal("same Claude AccountUUID failed to match without email")
 	}
-	// Legacy label-only Devin record is incomparable when incoming Devin lacks username.
+	// Legacy label-only Devin record (which may contain email in CPA) is incomparable
+	// when it does not positively match the incoming username.
 	legacyDevin := enrollmentCredential{credentialIdentity: credentialIdentity{Type: "devin", Provider: "devin", Label: "Devin (alice)"}}
 	if comparableInventoryIdentity("devin", "usr-1", "", enrollmentTag("devin", "usr-1"), legacyDevin) {
 		t.Fatal("treated label-only legacy Devin inventory as comparable without incoming username")
+	}
+	legacyDevinEmail := enrollmentCredential{credentialIdentity: credentialIdentity{Type: "devin", Provider: "devin", Label: "alice@example.com"}}
+	if comparableInventoryIdentity("devin", "usr-1", "alice", enrollmentTag("devin", "usr-1"), legacyDevinEmail) {
+		t.Fatal("treated email-labeled Devin inventory as comparable against username")
+	}
+	// CPA kimi.com alias must match provider "kimi".
+	kimiAlias := enrollmentCredential{credentialIdentity: credentialIdentity{Type: "kimi.com", Provider: "kimi.com", Note: enrollmentTag("kimi", "kimi-sub-42")}}
+	if !sameCredential("kimi", "kimi-sub-42", "", enrollmentTag("kimi", "kimi-sub-42"), kimiAlias) {
+		t.Fatal("kimi.com alias bypassed kimi duplicate check")
+	}
+	// Pending checks enforce comparability and stop blocking on expired legacy .json files.
+	a := testApp(t)
+	legacyClaudePending := filepath.Join(a.device.Dir, "claude-enroll-"+nonce()+".json")
+	if err := os.WriteFile(legacyClaudePending, []byte(`{"type":"claude","email":"old@example.com"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.device.checkPendingFor("claude", "", "uuid-1", "", enrollmentTag("claude", "uuid-1")); err == nil {
+		t.Fatal("incomparable recent legacy Claude pending file was ignored")
+	}
+	old := time.Now().Add(-pendingTTL - time.Second)
+	_ = os.Chtimes(legacyClaudePending, old, old)
+	if err := a.device.checkPendingFor("claude", "", "uuid-1", "", enrollmentTag("claude", "uuid-1")); err != nil {
+		t.Fatalf("expired legacy .json pending file permanently blocked saves: %v", err)
 	}
 }
 
@@ -640,7 +664,7 @@ func TestLegacyUntaggedInventoryAndDevinGenericLabel(t *testing.T) {
 }
 
 func TestOriginAndCPAURLValidation(t *testing.T) {
-	for _, bad := range []string{"https://", "https://example.com:", "https://example.com:443", "https://example.com:0443", "https://example.com:99999", "https://[::01]", "https://example.com?", "https://example.com#", "https://Example.com"} {
+	for _, bad := range []string{"https://", "https://example.com:", "https://example.com:443", "https://example.com:0443", "https://example.com:99999", "https://[::01]", "https://127.1", "https://2130706433", "https://example.com?", "https://example.com#", "https://Example.com"} {
 		if validatePublicOrigin(bad) == nil {
 			t.Fatalf("accepted invalid public origin %q", bad)
 		}
