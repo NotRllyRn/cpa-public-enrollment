@@ -664,7 +664,7 @@ func TestLegacyUntaggedInventoryAndDevinGenericLabel(t *testing.T) {
 }
 
 func TestOriginAndCPAURLValidation(t *testing.T) {
-	for _, bad := range []string{"https://", "https://example.com:", "https://example.com:443", "https://example.com:0443", "https://example.com:99999", "https://[::01]", "https://127.1", "https://2130706433", "https://example.com?", "https://example.com#", "https://Example.com"} {
+	for _, bad := range []string{"https://", "https://example.com:", "https://example.com:443", "https://example.com:0443", "https://example.com:99999", "https://[::01]", "https://127.1", "https://127.0x", "https://2130706433", "https://example.com?", "https://example.com#", "https://Example.com"} {
 		if validatePublicOrigin(bad) == nil {
 			t.Fatalf("accepted invalid public origin %q", bad)
 		}

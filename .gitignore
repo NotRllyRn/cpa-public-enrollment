@@ -2,3 +2,5 @@
 /cpa-public-enrollment
 .env
 *.key
+*.so
+*.h
