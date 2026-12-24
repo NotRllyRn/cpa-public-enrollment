@@ -35,7 +35,7 @@ func pendingName(name string) bool {
 	if !trimmed {
 		return false
 	}
-	if base, ok := strings.CutSuffix(rest, ".pending.json"); ok {
+	if base, ok := strings.CutSuffix(rest, ".pending"); ok {
 		rest = base
 	} else if base, ok := strings.CutSuffix(rest, ".json"); ok {
 		rest = base
@@ -96,6 +96,15 @@ func (d *Device) cleanupPendingPrefix(now time.Time, owner, filePrefix string) e
 	if err != nil {
 		return err
 	}
+	// Guard against state_dir overlapping CPA's auth directory: if uploaded CPA
+	// files are present here, never delete legacy .json records automatically.
+	sharedWithCPA := false
+	for _, e := range entries {
+		if uploadedCredentialName(e.Name()) {
+			sharedWithCPA = true
+			break
+		}
+	}
 	var firstErr error
 	recordErr := func(e error) {
 		if firstErr == nil {
@@ -108,6 +117,10 @@ func (d *Device) cleanupPendingPrefix(now time.Time, owner, filePrefix string) e
 			continue
 		}
 		if filePrefix != "" && prefix != filePrefix+"-" {
+			continue
+		}
+		if sharedWithCPA && strings.HasSuffix(e.Name(), ".json") {
+			recordErr(diagnostic("state_dir appears to share CPA's auth directory; refusing to delete legacy .json file"))
 			continue
 		}
 		info, err := os.Lstat(filepath.Join(d.Dir, e.Name()))

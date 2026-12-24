@@ -475,12 +475,154 @@ func TestPendingAndUploadFilenamesAreIsolated(t *testing.T) {
 		t.Fatalf("pending cleanup deleted uploaded CPA filename: %v", err)
 	}
 	// Pending duplicate check ignores unrelated corrupt provider files and uploaded CPA files.
-	corruptClaude := "claude-enroll-" + nonce() + ".pending.json"
+	corruptClaude := "claude-enroll-" + nonce() + ".pending"
 	if err := os.WriteFile(filepath.Join(a.device.Dir, corruptClaude), []byte(`not-json`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.device.checkPendingFor("kimi", "", "kimi-sub-1", "", enrollmentTag("kimi", "kimi-sub-1")); err != nil {
 		t.Fatalf("corrupt claude pending file blocked kimi: %v", err)
+	}
+	// Shared directory guard: legacy .json pending files must not be deleted when uploaded CPA files coexist.
+	legacyCodex := "codex-device-" + nonce() + ".json"
+	if err := os.WriteFile(filepath.Join(a.device.Dir, legacyCodex), []byte(`{"type":"codex"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(filepath.Join(a.device.Dir, legacyCodex), old, old)
+	if err := a.device.cleanupPending(time.Now(), ""); err == nil {
+		t.Fatal("expected shared-directory guard error for legacy .json file")
+	}
+	if _, err := os.Stat(filepath.Join(a.device.Dir, legacyCodex)); err != nil {
+		t.Fatalf("shared-directory guard deleted legacy .json file: %v", err)
+	}
+}
+
+func TestKimiPollExpiryDeferredAndSlotHeldThroughAdoption(t *testing.T) {
+	a := testApp(t)
+	pollEntered := make(chan struct{})
+	pollRelease := make(chan struct{})
+	jwtPayload := "eyJzdWIiOiJraW1pLXVzZXItODgifQ"
+	a.device.HTTP = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		close(pollEntered)
+		<-pollRelease
+		return response(`{"access_token":"hdr.` + jwtPayload + `.sig","refresh_token":"km-refresh","token_type":"Bearer","expires_in":3600}`), nil
+	})}
+	var uploadedName, uploadedNote string
+	var mu sync.Mutex
+	gets := 0
+	a.management = NewManagement("https://private.example", "admin-secret")
+	a.management.HTTP.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.Method == "POST" {
+			var tok kimiToken
+			raw, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(raw, &tok)
+			mu.Lock()
+			uploadedName, uploadedNote = r.URL.Query().Get("name"), tok.Note
+			mu.Unlock()
+			return response(`{"status":"ok"}`), nil
+		}
+		gets++
+		if gets == 1 {
+			return response(`{"files":[]}`), nil
+		}
+		mu.Lock()
+		n, note := uploadedName, uploadedNote
+		mu.Unlock()
+		return response(fmt.Sprintf(`{"files":[{"name":%q,"type":"kimi","provider":"kimi","label":"kimi","note":%q,"source":"file","adopted":true}]}`, n, note)), nil
+	})
+	w := request(a, "/kimi/session", map[string]any{}, nil, a.origin)
+	c := w.Result().Cookies()[0]
+	var s flow
+	_ = json.Unmarshal(w.Body.Bytes(), &s)
+	w = request(a, "/kimi/start", map[string]any{"CSRF": s.CSRF, "Consent": true}, c, a.origin)
+	_ = json.Unmarshal(w.Body.Bytes(), &s)
+	w = request(a, "/kimi/created", map[string]any{
+		"CSRF": s.CSRF, "Lease": s.Lease, "ID": "dev-code", "Code": "EXP-1",
+		"DeviceID": "0123456789abcdef0123456789abcdef", "VerificationURI": "https://auth.kimi.com/device", "Interval": 5,
+	}, c, a.origin)
+	if w.Code != 200 {
+		t.Fatal(w.Body.String())
+	}
+	a.sessions[c.Value].Until = time.Now().Add(-time.Second)
+	// Hold a.adopt so the commit goroutine blocks inside commitWithAdopt.
+	a.adopt.Lock()
+	pollDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		pollDone <- request(a, "/kimi/poll", map[string]any{"CSRF": s.CSRF}, c, a.origin)
+	}()
+	<-pollEntered
+	// Force expiry + pruning while Kimi poll is in-flight: must NOT discard the lease!
+	a.mu.Lock()
+	a.sessions[c.Value].Expires = time.Now().Add(-time.Second)
+	a.pruneSessions(time.Now())
+	statusDuringPoll := a.sessions[c.Value].Status
+	a.mu.Unlock()
+	if statusDuringPoll != "waiting" {
+		a.adopt.Unlock()
+		close(pollRelease)
+		t.Fatalf("active kimi poll expired prematurely: %s", statusDuringPoll)
+	}
+	close(pollRelease)
+	resp := <-pollDone
+	if resp.Code != 200 || !strings.Contains(resp.Body.String(), `"status":"saving"`) {
+		a.adopt.Unlock()
+		t.Fatalf("expected saving after in-flight kimi approval, got %d %s", resp.Code, resp.Body.String())
+	}
+	// While adoption is blocked, the poll slot must remain occupied.
+	if len(a.pollSlots) != 1 {
+		a.adopt.Unlock()
+		t.Fatalf("expected poll slot held during adoption, got %d", len(a.pollSlots))
+	}
+	a.adopt.Unlock()
+	_ = a.waitWork(context.Background())
+	if len(a.pollSlots) != 0 {
+		t.Fatalf("poll slot leaked after adoption: %d", len(a.pollSlots))
+	}
+	w = request(a, "/kimi/status", map[string]any{"CSRF": s.CSRF}, c, a.origin)
+	if !strings.Contains(w.Body.String(), `"status":"complete"`) {
+		t.Fatalf("expected complete, got %s", w.Body.String())
+	}
+}
+
+func TestLegacyUntaggedInventoryAndDevinGenericLabel(t *testing.T) {
+	// Generic "devin" label must not match username "Devin", and untagged legacy Kimi/Devin fail closed.
+	genericDevin := enrollmentCredential{credentialIdentity: credentialIdentity{Type: "devin", Provider: "devin", Label: "devin"}}
+	if sameCredential("devin", "usr-1", "Devin", enrollmentTag("devin", "usr-1"), genericDevin) {
+		t.Fatal("generic provider label matched Devin username")
+	}
+	if hasInventoryIdentity("devin", genericDevin) {
+		t.Fatal("generic devin label counted as member identity")
+	}
+	genericKimi := enrollmentCredential{credentialIdentity: credentialIdentity{Type: "kimi", Provider: "kimi", Label: "kimi"}}
+	if hasInventoryIdentity("kimi", genericKimi) {
+		t.Fatal("generic kimi label counted as member identity")
+	}
+	// Conflicting tags take precedence over matching label/email.
+	otherTag := enrollmentCredential{credentialIdentity: credentialIdentity{Type: "devin", Provider: "devin", Label: "Devin (alice)", Note: enrollmentTag("devin", "usr-other")}}
+	if sameCredential("devin", "usr-1", "alice", enrollmentTag("devin", "usr-1"), otherTag) {
+		t.Fatal("conflicting enrollment tag was ignored")
+	}
+}
+
+func TestOriginAndCPAURLValidation(t *testing.T) {
+	for _, bad := range []string{"https://", "https://example.com:", "https://example.com:443", "https://example.com:0443", "https://example.com:99999", "https://[::01]", "https://example.com?", "https://example.com#", "https://Example.com"} {
+		if validatePublicOrigin(bad) == nil {
+			t.Fatalf("accepted invalid public origin %q", bad)
+		}
+	}
+	for _, good := range []string{"https://enroll.example.com", "https://enroll.example.com:8443", "https://[::1]:8443"} {
+		if err := validatePublicOrigin(good); err != nil {
+			t.Fatalf("rejected valid public origin %q: %v", good, err)
+		}
+	}
+	for _, bad := range []string{"http://127.0.0.1:8317#", "http://127.0.0.1:8317?", "http://:8317", "http://127.0.0.1:99999"} {
+		if validateCPAURL(bad) == nil {
+			t.Fatalf("accepted invalid cpa_url %q", bad)
+		}
+	}
+	for _, good := range []string{"http://127.0.0.1:8317", "http://127.0.0.1:8317/", "https://cpa.internal:8443"} {
+		if err := validateCPAURL(good); err != nil {
+			t.Fatalf("rejected valid cpa_url %q: %v", good, err)
+		}
 	}
 }
 
@@ -545,6 +687,10 @@ func TestAdoptionVerificationRequiresProviderAndIdentity(t *testing.T) {
 	wrongTag := enrollmentCredential{Name: "kimi-cpa-abc.json", Source: "file", Adopted: true, credentialIdentity: credentialIdentity{Type: "kimi", Note: enrollmentTag("kimi", "other-user")}}
 	if adoptedCredentialMatches("kimi", "kimi-cpa-abc.json", cred, wrongTag) {
 		t.Fatal("accepted adoption with conflicting identity tag")
+	}
+	missingTag := enrollmentCredential{Name: "kimi-cpa-abc.json", Source: "file", Adopted: true, credentialIdentity: credentialIdentity{Type: "kimi"}}
+	if adoptedCredentialMatches("kimi", "kimi-cpa-abc.json", cred, missingTag) {
+		t.Fatal("accepted adoption without positive identity evidence")
 	}
 	valid := enrollmentCredential{Name: "kimi-cpa-abc.json", Source: "file", Adopted: true, credentialIdentity: credentialIdentity{Type: "kimi", Note: cred.Tag}}
 	if !adoptedCredentialMatches("kimi", "kimi-cpa-abc.json", cred, valid) {

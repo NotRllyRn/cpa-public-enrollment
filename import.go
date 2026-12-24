@@ -28,11 +28,9 @@ func (a *app) inventoryFor(ctx context.Context, provider string) ([]enrollmentCr
 	if v.Files == nil {
 		return nil, diagnostic("inventory response is missing the files list")
 	}
-	if provider == "codex" {
-		for _, c := range *v.Files {
-			if (c.Type == "codex" || c.Provider == "codex") && (c.account() == "" || strings.TrimSpace(c.Email) == "") {
-				return nil, diagnostic("inventory contains a Codex credential without a member identity; duplicate checking is unsafe")
-			}
+	for _, c := range *v.Files {
+		if c.matchesProvider(provider) && !hasInventoryIdentity(provider, c) {
+			return nil, diagnostic("inventory contains a " + providerOrDefault(provider).Name + " credential without a member identity; duplicate checking is unsafe")
 		}
 	}
 	return *v.Files, nil
@@ -84,9 +82,9 @@ func (a *app) commitCredential(ctx context.Context, s *flow, cred enrolledCreden
 		a.fail(s, "operator-review", "Checking pending enrollments failed", err)
 		return
 	}
-	pendingFile := p.FilePrefix + "-" + nonce() + ".pending.json"
+	pendingFile := p.FilePrefix + "-" + nonce() + ".pending"
 	if s.Owner != "" {
-		pendingFile = p.FilePrefix + "-" + s.Owner + "-" + nonce() + ".pending.json"
+		pendingFile = p.FilePrefix + "-" + s.Owner + "-" + nonce() + ".pending"
 	}
 	uploadName := p.ID + "-cpa-" + nonce() + ".json"
 	if err := a.device.persistJSON(pendingFile, cred.Payload); err != nil {
@@ -154,20 +152,48 @@ func adoptedCredentialMatches(provider, uploadName string, cred enrolledCredenti
 	if cred.Tag != "" && c.Note != "" && !strings.Contains(c.Note, cred.Tag) {
 		return false
 	}
-	if cred.MatchEmail != "" && strings.TrimSpace(c.Email) != "" && !strings.EqualFold(strings.TrimSpace(c.Email), strings.TrimSpace(cred.MatchEmail)) {
-		return false
+	tagMatch := cred.Tag != "" && strings.Contains(c.Note, cred.Tag)
+	switch provider {
+	case "claude":
+		if cred.Account != "" && c.AccountUUID != "" && c.AccountUUID != cred.Account {
+			return false
+		}
+		if cred.MatchEmail != "" && strings.TrimSpace(c.Email) != "" && !strings.EqualFold(strings.TrimSpace(c.Email), strings.TrimSpace(cred.MatchEmail)) {
+			return false
+		}
+		emailMatch := cred.MatchEmail != "" && strings.EqualFold(strings.TrimSpace(c.Email), strings.TrimSpace(cred.MatchEmail))
+		uuidMatch := cred.Account != "" && c.AccountUUID == cred.Account
+		return tagMatch || emailMatch || uuidMatch
+	case "kimi":
+		if cred.Account != "" && c.Account != "" && c.Account != cred.Account {
+			return false
+		}
+		return tagMatch || (cred.Account != "" && c.Account == cred.Account)
+	case "devin":
+		if cred.Account != "" && c.UserID != "" && c.UserID != cred.Account {
+			return false
+		}
+		if cred.MatchEmail != "" && strings.TrimSpace(c.UserName) != "" && !strings.EqualFold(strings.TrimSpace(c.UserName), strings.TrimSpace(cred.MatchEmail)) {
+			return false
+		}
+		userMatch := cred.Account != "" && c.UserID == cred.Account
+		nameMatch := cred.MatchEmail != "" && strings.EqualFold(strings.TrimSpace(c.UserName), strings.TrimSpace(cred.MatchEmail))
+		return tagMatch || userMatch || nameMatch
+	default:
+		return tagMatch
 	}
-	return true
 }
 
-// commitWithAdopt acquires a.adopt only after upstream token exchange succeeded,
-// and grants the CPA import + adoption phase its own bounded 90s deadline so
-// queued saves are not starved by an earlier slow upload.
+// commitWithAdopt bounds total save lifetime (including waiting for a.adopt)
+// within 90s so queued saves cannot outlive the 105s native quiesce deadline.
 func (a *app) commitWithAdopt(s *flow, cred enrolledCredential) {
-	a.adopt.Lock()
-	defer a.adopt.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
+	if !a.adopt.LockContext(ctx) {
+		a.fail(s, "operator-review", "Waiting to save credential failed", ctx.Err())
+		return
+	}
+	defer a.adopt.Unlock()
 	a.commitCredential(ctx, s, cred)
 }
 

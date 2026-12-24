@@ -36,10 +36,12 @@ func newHTTPServer(addr string, handler http.Handler) *http.Server {
 	}
 }
 
-func (a *app) startCleanupLoop(ctx context.Context) <-chan struct{} {
-	done := make(chan struct{})
+func (a *app) startCleanupLoop(ctx context.Context) {
+	a.mu.Lock()
+	a.trackWork()
+	a.mu.Unlock()
 	go func() {
-		defer close(done)
+		defer a.finishWork()
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 		for {
@@ -54,7 +56,50 @@ func (a *app) startCleanupLoop(ctx context.Context) <-chan struct{} {
 			}
 		}
 	}()
-	return done
+}
+
+// adoptMutex is a channel-backed mutex that supports context-bounded LockContext
+// while remaining zero-value usable and drop-in compatible with sync.Mutex.
+type adoptMutex struct {
+	once sync.Once
+	ch   chan struct{}
+}
+
+func (m *adoptMutex) init() {
+	m.once.Do(func() {
+		m.ch = make(chan struct{}, 1)
+		m.ch <- struct{}{}
+	})
+}
+
+func (m *adoptMutex) Lock() {
+	m.init()
+	<-m.ch
+}
+
+func (m *adoptMutex) TryLock() bool {
+	m.init()
+	select {
+	case <-m.ch:
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *adoptMutex) LockContext(ctx context.Context) bool {
+	m.init()
+	select {
+	case <-m.ch:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (m *adoptMutex) Unlock() {
+	m.init()
+	m.ch <- struct{}{}
 }
 
 // trackWork records an active background task under a.mu.
@@ -111,13 +156,16 @@ func (s *flow) retainedUntil() time.Time {
 	return s.Expires.Add(sessionGrace)
 }
 func (s *flow) expire(now time.Time) {
+	if s.Polling {
+		return
+	}
 	if !now.Before(s.Expires) && (s.Status == "idle" || s.Status == "creating" || s.Status == "waiting") {
 		s.Status = "expired"
 		s.clearTransient()
 	}
 }
 func (a *app) expireStalePollLease(s *flow, now time.Time) {
-	if s.Status == "waiting" && s.Lease != "" && !s.PollUntil.IsZero() && now.After(s.PollUntil) {
+	if !s.Polling && s.Status == "waiting" && s.Lease != "" && !s.PollUntil.IsZero() && now.After(s.PollUntil) {
 		s.Status = "error"
 		s.Message = "The last sign-in check could not be confirmed. Reset before trying again."
 		s.Finished = now
@@ -133,7 +181,7 @@ func (a *app) pruneSessions(now time.Time) {
 			a.notify(s, "enrollment")
 		}
 		a.expireStalePollLease(s, now)
-		if !s.Resetting && s.Status != "saving" && s.Status != "verifying" && !now.Before(s.retainedUntil()) {
+		if !s.Resetting && !s.Polling && s.Status != "saving" && s.Status != "verifying" && !now.Before(s.retainedUntil()) {
 			delete(a.sessions, id)
 		}
 	}
@@ -260,6 +308,7 @@ type flow struct {
 	Email       string    `json:"-"`
 	Reported    bool      `json:"-"`
 	Resetting   bool      `json:"-"`
+	Polling     bool      `json:"-"`
 	Owner       string    `json:"-"`
 	Verifier    string    `json:"-"`
 	State       string    `json:"-"`
@@ -302,7 +351,7 @@ type app struct {
 	operatorName     string
 	device           *Device
 	management       *Management
-	adopt            sync.Mutex
+	adopt            adoptMutex
 	activeWork       int
 	workIdle         chan struct{}
 }
@@ -377,8 +426,8 @@ func (a *app) launchExchange(s *flow, releaseSlot func(), fn func(context.Contex
 }
 
 // handleKimiPoll performs one server-side Kimi device-token check without holding
-// a.adopt, using a bounded poll slot and tracked work so unapproved polls never
-// block saves across providers and shutdown/quiesce still drains cleanly.
+// a.adopt, using a bounded poll slot (held through adoption if approved) and
+// tracked work so unapproved polls never block saves and quiesce drains cleanly.
 // Caller holds a.mu; this function always releases a.mu before returning.
 func (a *app) handleKimiPoll(w http.ResponseWriter, _ *http.Request, s *flow, now time.Time) {
 	if !a.allowRate("poll:"+s.Owner, now, 15, time.Minute) {
@@ -396,6 +445,7 @@ func (a *app) handleKimiPoll(w http.ResponseWriter, _ *http.Request, s *flow, no
 	deviceCode := s.ID
 	deviceID := s.DeviceID
 	s.Lease = lease
+	s.Polling = true
 	s.Until = now.Add(time.Duration(s.Interval) * time.Second)
 	s.PollUntil = now.Add(20 * time.Second)
 	a.trackWork()
@@ -406,38 +456,49 @@ func (a *app) handleKimiPoll(w http.ResponseWriter, _ *http.Request, s *flow, no
 	pollCtx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
 	res, err := a.device.pollKimiOnce(pollCtx, deviceCode, deviceID)
 	cancel()
-	releaseSlot()
 
 	a.mu.Lock()
+	s.Polling = false
 	after := time.Now()
-	// If the session moved out of waiting/lease while we polled, never overwrite it
-	// unless Kimi already issued a token (handled below only while still waiting).
+	finishPoll := func(status, message string, notify bool) {
+		if status != "" {
+			s.Status = status
+			s.Message = message
+			s.Finished = after
+			s.clearTransient()
+			if notify {
+				a.notify(s, "enrollment")
+			}
+		} else {
+			s.Lease = ""
+			s.PollUntil = time.Time{}
+		}
+		out := snapshotFlow(s, after, false)
+		a.mu.Unlock()
+		releaseSlot()
+		a.finishWork()
+		respond(w, out)
+	}
 	if s.Status != "waiting" || s.Lease != lease {
 		out := snapshotFlow(s, after, false)
 		a.mu.Unlock()
+		releaseSlot()
 		a.finishWork()
 		respond(w, out)
 		return
 	}
 	if err != nil {
-		s.Status = "error"
-		s.Message = "Checking Kimi device approval failed: " + safeReason(err) + "."
-		s.Finished = after
-		s.clearTransient()
-		a.notify(s, "enrollment")
-		out := snapshotFlow(s, after, false)
-		a.mu.Unlock()
-		a.finishWork()
-		respond(w, out)
+		finishPoll("error", "Checking Kimi device approval failed: "+safeReason(err)+".", true)
 		return
 	}
 	if res.Token != nil {
-		// Approval succeeded; commit even if s.Expires ticked past during this poll.
+		// Approval succeeded; keep poll slot and tracked work through adoption.
 		s.Status = "saving"
 		s.clearTransient()
 		tok := res.Token
 		go func() {
 			defer a.finishWork()
+			defer releaseSlot()
 			a.commitWithAdopt(s, enrolledCredential{
 				Provider:    "kimi",
 				Account:     tok.AccountID,
@@ -453,26 +514,11 @@ func (a *app) handleKimiPoll(w http.ResponseWriter, _ *http.Request, s *flow, no
 		return
 	}
 	if res.Denied {
-		s.Status = "error"
-		s.Message = "Sign-in was denied on Kimi."
-		s.Finished = after
-		s.clearTransient()
-		a.notify(s, "enrollment")
-		out := snapshotFlow(s, after, false)
-		a.mu.Unlock()
-		a.finishWork()
-		respond(w, out)
+		finishPoll("error", "Sign-in was denied on Kimi.", true)
 		return
 	}
 	if res.Expired || !after.Before(s.Expires) {
-		s.Status = "expired"
-		s.Finished = after
-		s.clearTransient()
-		a.notify(s, "enrollment")
-		out := snapshotFlow(s, after, false)
-		a.mu.Unlock()
-		a.finishWork()
-		respond(w, out)
+		finishPoll("expired", "", true)
 		return
 	}
 	if res.Pending {
@@ -485,12 +531,7 @@ func (a *app) handleKimiPoll(w http.ResponseWriter, _ *http.Request, s *flow, no
 		}
 		s.Until = after.Add(time.Duration(delay) * time.Second)
 	}
-	s.Lease = ""
-	s.PollUntil = time.Time{}
-	out := snapshotFlow(s, after, false)
-	a.mu.Unlock()
-	a.finishWork()
-	respond(w, out)
+	finishPoll("", "", false)
 }
 
 func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -592,6 +633,7 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			cookieVal = cookie.Value
 			owner = pendingOwner(cookieVal)
 		}
+		a.trackWork()
 		a.mu.Unlock()
 
 		// Never perform filesystem cleanup under a.mu or block waiting on adoption.
@@ -601,6 +643,7 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				s.Resetting = false
 				a.mu.Unlock()
 			}
+			a.finishWork()
 			sessionError(w, 409, "save_busy", "A save is still running. Check status before resetting.")
 			return
 		}
@@ -609,6 +652,7 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			err = a.device.cleanupPendingPrefix(now, owner, p.FilePrefix)
 		}
 		a.adopt.Unlock()
+		a.finishWork()
 
 		a.mu.Lock()
 		if s != nil {
@@ -777,7 +821,6 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if s.Status != "waiting" || now.Before(s.Until) || s.Lease != "" {
-				a.expireStalePollLease(s, now)
 				out := snapshotFlow(s, now, false)
 				a.mu.Unlock()
 				respond(w, out)
@@ -879,7 +922,6 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.clearTransient()
 			a.notify(s, "client_failure")
 		case "/status":
-			a.expireStalePollLease(s, now)
 		default:
 			a.mu.Unlock()
 			sessionError(w, 404, "not_found", "Unknown sign-in endpoint.")

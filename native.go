@@ -35,12 +35,11 @@ type pluginConfig struct {
 	WebhookURL        string `yaml:"webhook_url"`
 }
 type runningPlugin struct {
-	config      pluginConfig
-	app         *app
-	server      *http.Server
-	cancel      context.CancelFunc
-	done        chan struct{}
-	cleanupDone <-chan struct{}
+	config pluginConfig
+	app    *app
+	server *http.Server
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 var nativeRuntime struct {
@@ -137,7 +136,7 @@ func (r *runningPlugin) listen() error {
 	go func() { defer close(done); _ = srv.Serve(listener) }()
 	ctx, cancel := context.WithCancel(context.Background())
 	r.cancel = cancel
-	r.cleanupDone = r.app.startCleanupLoop(ctx)
+	r.app.startCleanupLoop(ctx)
 	return nil
 }
 
@@ -163,14 +162,6 @@ func (r *runningPlugin) quiesce(timeout time.Duration) error {
 		stop()
 		<-r.done
 		r.server = nil
-	}
-	if r.cleanupDone != nil {
-		select {
-		case <-r.cleanupDone:
-			r.cleanupDone = nil
-		case <-ctx.Done():
-			return errors.New("cleanup worker drain timed out; replacement must be aborted")
-		}
 	}
 	if err := r.app.waitWork(ctx); err != nil {
 		return errors.New("save drain timed out; replacement must be aborted")

@@ -276,12 +276,40 @@ func (c enrollmentCredential) account() string {
 	return c.Claims.Auth.Account
 }
 
+func hasEnrollmentTag(note string) bool {
+	return strings.Contains(note, "cpa-enroll:v1:")
+}
+
+func nonGenericLabel(provider, label string) string {
+	l := strings.TrimSpace(label)
+	if l == "" || strings.EqualFold(l, provider) {
+		return ""
+	}
+	return l
+}
+
+func hasInventoryIdentity(provider string, c enrollmentCredential) bool {
+	switch provider {
+	case "codex":
+		return c.account() != "" && strings.TrimSpace(c.Email) != ""
+	case "claude":
+		return hasEnrollmentTag(c.Note) || c.AccountUUID != "" || strings.TrimSpace(c.Email) != "" || nonGenericLabel("claude", c.Label) != ""
+	case "kimi":
+		return hasEnrollmentTag(c.Note) || c.Account != "" || c.DeviceID != ""
+	case "devin":
+		return hasEnrollmentTag(c.Note) || c.UserID != "" || strings.TrimSpace(c.UserName) != "" || nonGenericLabel("devin", c.Label) != ""
+	default:
+		return true
+	}
+}
+
 func sameCredential(provider, account, email, tag string, c enrollmentCredential) bool {
 	if !c.matchesProvider(provider) {
 		return false
 	}
-	if tag != "" && c.Note != "" && strings.Contains(c.Note, tag) {
-		return true
+	// When both records carry enrollment tags, the tag is authoritative.
+	if tag != "" && hasEnrollmentTag(c.Note) {
+		return strings.Contains(c.Note, tag)
 	}
 	switch provider {
 	case "claude":
@@ -289,7 +317,12 @@ func sameCredential(provider, account, email, tag string, c enrollmentCredential
 			return account == c.AccountUUID && (email == "" || strings.EqualFold(strings.TrimSpace(email), strings.TrimSpace(c.Email)))
 		}
 		if e := strings.TrimSpace(email); e != "" {
-			return strings.EqualFold(e, strings.TrimSpace(c.Email)) || strings.EqualFold(e, strings.TrimSpace(c.Label))
+			if strings.EqualFold(e, strings.TrimSpace(c.Email)) {
+				return true
+			}
+			if lbl := nonGenericLabel("claude", c.Label); lbl != "" && strings.EqualFold(e, lbl) {
+				return true
+			}
 		}
 		return false
 	case "kimi":
@@ -299,12 +332,13 @@ func sameCredential(provider, account, email, tag string, c enrollmentCredential
 			return account == c.UserID
 		}
 		if name := strings.TrimSpace(email); name != "" {
-			if strings.EqualFold(name, strings.TrimSpace(c.UserName)) || strings.EqualFold(name, strings.TrimSpace(c.Label)) {
+			if strings.EqualFold(name, strings.TrimSpace(c.UserName)) {
 				return true
 			}
-			// CPA v8 inventory exposes Devin credentials via label ("Devin (<user>)" or "Devin (<user> - <email>)").
-			if strings.HasPrefix(c.Label, "Devin ("+name+")") || strings.HasPrefix(c.Label, "Devin ("+name+" - ") {
-				return true
+			if lbl := nonGenericLabel("devin", c.Label); lbl != "" {
+				if strings.EqualFold(name, lbl) || strings.HasPrefix(lbl, "Devin ("+name+")") || strings.HasPrefix(lbl, "Devin ("+name+" - ") {
+					return true
+				}
 			}
 		}
 		return false

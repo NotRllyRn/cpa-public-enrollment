@@ -47,7 +47,7 @@ func main() {
 	srv := newHTTPServer(env("ENROLL_LISTEN", "0.0.0.0:8318"), a)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	cleanupDone := a.startCleanupLoop(ctx)
+	a.startCleanupLoop(ctx)
 	done := make(chan error, 1)
 	go func() { done <- srv.ListenAndServe() }()
 	var listenErr error
@@ -60,14 +60,13 @@ func main() {
 		}
 	}
 	stop()
-	<-cleanupDone
 	a.mu.Lock()
 	a.closing = true
 	a.mu.Unlock()
 	shutdown, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutdown)
-	// Shutdown closes public admission before waiting for in-flight saves.
+	// Shutdown closes public admission before waiting for cleanup and in-flight saves.
 	_ = a.waitWork(context.Background())
 	if listenErr != nil {
 		os.Exit(1)
