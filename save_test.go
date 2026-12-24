@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -26,7 +27,7 @@ func TestApprovalAtMostOneExchangeAndShutdownFence(t *testing.T) {
 	if request(a, "/approved", input, cookie, a.origin).Code != 200 {
 		t.Fatal("approval")
 	}
-	a.wg.Wait()
+	_ = a.waitWork(context.Background())
 	// Failed exchange is terminal too: no retry of a possibly consumed authorization code.
 	if request(a, "/approved", input, cookie, a.origin).Code != 409 {
 		t.Fatal("failed exchange retried")
@@ -87,7 +88,7 @@ func TestDeadlineRetainsSaveResult(t *testing.T) {
 		}
 	}
 	close(release)
-	a.wg.Wait()
+	_ = a.waitWork(context.Background())
 	w := request(a, "/status", input, cookie, a.origin)
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"status":"operator-review"`) {
 		t.Fatal(w.Body)

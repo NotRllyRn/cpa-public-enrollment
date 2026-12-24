@@ -23,6 +23,11 @@ func TestActualCPAHostReplacement(t *testing.T) {
 	if host == "" {
 		t.Skip("set CPA_HOST_SOURCE to the CPA source checkout")
 	}
+	absHost, err := filepath.Abs(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host = absHost
 	dir := t.TempDir()
 	source := hostReplacementTest
 	for _, version := range []string{"ONE", "TWO"} {
@@ -47,6 +52,8 @@ func TestActualCPAHostReplacement(t *testing.T) {
 	cmd.Dir = host
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("actual host replacement: %v\n%s", err, output)
+	} else if !strings.Contains(string(output), "--- PASS: TestPublicEnrollmentActualReplacement") {
+		t.Fatalf("actual host replacement test did not run:\n%s", output)
 	} else {
 		t.Log(string(output))
 	}

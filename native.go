@@ -11,7 +11,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -36,11 +35,12 @@ type pluginConfig struct {
 	WebhookURL        string `yaml:"webhook_url"`
 }
 type runningPlugin struct {
-	config pluginConfig
-	app    *app
-	server *http.Server
-	cancel context.CancelFunc
-	done   chan struct{}
+	config      pluginConfig
+	app         *app
+	server      *http.Server
+	cancel      context.CancelFunc
+	done        chan struct{}
+	cleanupDone <-chan struct{}
 }
 
 var nativeRuntime struct {
@@ -64,13 +64,11 @@ func parsePluginConfig(raw []byte) (pluginConfig, error) {
 	if c.CPAURL == "" {
 		c.CPAURL = "http://127.0.0.1:8317"
 	}
-	u, e := url.Parse(c.PublicOrigin)
-	if e != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
-		return c, errors.New("public_origin must be an exact HTTPS origin without trailing slash")
+	if err := validatePublicOrigin(c.PublicOrigin); err != nil {
+		return c, err
 	}
-	u, e = url.Parse(c.CPAURL)
-	if e != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
-		return c, errors.New("cpa_url must be a private management origin")
+	if err := validateCPAURL(c.CPAURL); err != nil {
+		return c, err
 	}
 	if !filepath.IsAbs(c.StateDir) || !filepath.IsAbs(c.ManagementKeyFile) {
 		return c, errors.New("state_dir and management_key_file must be absolute paths")
@@ -127,7 +125,7 @@ func (r *runningPlugin) listen() error {
 	if err != nil {
 		return errors.New("cannot bind enrollment listener: " + err.Error())
 	}
-	srv := &http.Server{Handler: r.app, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10}
+	srv := newHTTPServer("", r.app)
 	done := make(chan struct{})
 	r.server, r.done = srv, done
 	r.app.mu.Lock()
@@ -139,21 +137,7 @@ func (r *runningPlugin) listen() error {
 	go func() { defer close(done); _ = srv.Serve(listener) }()
 	ctx, cancel := context.WithCancel(context.Background())
 	r.cancel = cancel
-	go func() {
-		ticker := time.NewTicker(time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case now := <-ticker.C:
-				r.app.cleanupPending(now)
-				r.app.mu.Lock()
-				r.app.pruneSessions(now)
-				r.app.mu.Unlock()
-			}
-		}
-	}()
+	r.cleanupDone = r.app.startCleanupLoop(ctx)
 	return nil
 }
 
@@ -165,9 +149,10 @@ const quiesceTimeout = 105 * time.Second
 func (r *runningPlugin) quiesce(timeout time.Duration) error {
 	r.app.mu.Lock()
 	r.app.closing = true
-	saveDone := r.app.saveDone
 	r.app.mu.Unlock()
-	r.cancel()
+	if r.cancel != nil {
+		r.cancel()
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	if r.server != nil {
@@ -179,21 +164,19 @@ func (r *runningPlugin) quiesce(timeout time.Duration) error {
 		<-r.done
 		r.server = nil
 	}
-	drained := make(chan struct{})
-	go func() {
-		r.app.wg.Wait()
-		if saveDone != nil {
-			<-saveDone
+	if r.cleanupDone != nil {
+		select {
+		case <-r.cleanupDone:
+			r.cleanupDone = nil
+		case <-ctx.Done():
+			return errors.New("cleanup worker drain timed out; replacement must be aborted")
 		}
-		close(drained)
-	}()
-	select {
-	case <-drained:
-		r.app.webhook.stop()
-		return nil
-	case <-ctx.Done():
+	}
+	if err := r.app.waitWork(ctx); err != nil {
 		return errors.New("save drain timed out; replacement must be aborted")
 	}
+	r.app.webhook.stop()
+	return nil
 }
 func quiesce() error {
 	nativeRuntime.Lock()

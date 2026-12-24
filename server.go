@@ -24,6 +24,84 @@ func nonce() string {
 
 const sessionGrace = 5 * time.Minute
 
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       30 * time.Second,
+		MaxHeaderBytes:    16 << 10,
+	}
+}
+
+func (a *app) startCleanupLoop(ctx context.Context) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case now := <-ticker.C:
+				a.cleanupPending(now)
+				a.mu.Lock()
+				a.pruneSessions(now)
+				a.mu.Unlock()
+			}
+		}
+	}()
+	return done
+}
+
+// trackWork records an active background task under a.mu.
+func (a *app) trackWork() {
+	a.activeWork++
+	if a.workIdle == nil {
+		a.workIdle = make(chan struct{})
+	}
+}
+
+func (a *app) finishWork() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.activeWork > 0 {
+		a.activeWork--
+	}
+	if a.activeWork == 0 && a.workIdle != nil {
+		close(a.workIdle)
+		a.workIdle = nil
+	}
+}
+
+// waitWork waits until all tracked background work completes or ctx expires.
+// Safe across timed-out quiesce and subsequent rollback/reopen cycles.
+func (a *app) waitWork(ctx context.Context) error {
+	for {
+		a.mu.Lock()
+		if a.activeWork == 0 {
+			a.mu.Unlock()
+			return nil
+		}
+		ch := a.workIdle
+		a.mu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func (s *flow) clearTransient() {
+	s.ID, s.Code, s.Lease, s.AuthURL, s.Destination, s.Verifier, s.State, s.DeviceID = "", "", "", "", "", "", "", ""
+	s.Prefilled = false
+	s.PollUntil = time.Time{}
+}
+
 // Retention never extends authorization. In-flight saves keep their identity
 // until they publish a result; terminal results then remain visible for 5 minutes.
 func (s *flow) retainedUntil() time.Time {
@@ -35,7 +113,16 @@ func (s *flow) retainedUntil() time.Time {
 func (s *flow) expire(now time.Time) {
 	if !now.Before(s.Expires) && (s.Status == "idle" || s.Status == "creating" || s.Status == "waiting") {
 		s.Status = "expired"
-		s.ID, s.Code, s.Lease, s.AuthURL, s.Verifier, s.State, s.DeviceID = "", "", "", "", "", "", ""
+		s.clearTransient()
+	}
+}
+func (a *app) expireStalePollLease(s *flow, now time.Time) {
+	if s.Status == "waiting" && s.Lease != "" && !s.PollUntil.IsZero() && now.After(s.PollUntil) {
+		s.Status = "error"
+		s.Message = "The last sign-in check could not be confirmed. Reset before trying again."
+		s.Finished = now
+		s.clearTransient()
+		a.notify(s, "enrollment")
 	}
 }
 func (a *app) pruneSessions(now time.Time) {
@@ -45,10 +132,20 @@ func (a *app) pruneSessions(now time.Time) {
 		if active && s.Status == "expired" {
 			a.notify(s, "enrollment")
 		}
-		if s.Status != "saving" && s.Status != "verifying" && !now.Before(s.retainedUntil()) {
+		a.expireStalePollLease(s, now)
+		if !s.Resetting && s.Status != "saving" && s.Status != "verifying" && !now.Before(s.retainedUntil()) {
 			delete(a.sessions, id)
 		}
 	}
+}
+
+func (a *app) hasIdleSession() bool {
+	for _, s := range a.sessions {
+		if s.Status == "idle" && !s.Resetting {
+			return true
+		}
+	}
+	return false
 }
 
 // evictIdleSession reclaims the oldest idle (unstarted) session when the map is
@@ -58,7 +155,7 @@ func (a *app) evictIdleSession() bool {
 	var oldestID string
 	var oldestAt time.Time
 	for id, s := range a.sessions {
-		if s.Status != "idle" {
+		if s.Status != "idle" || s.Resetting {
 			continue
 		}
 		if oldestID == "" || s.Created.Before(oldestAt) {
@@ -115,8 +212,10 @@ func (a *app) allowRate(key string, now time.Time, limit int, window time.Durati
 			}
 		}
 		if len(a.rateLimits) >= 4096 {
-			// Hard cap fallback: shed map to prevent unbounded memory growth.
-			a.rateLimits = make(map[string][]time.Time)
+			if _, exists := a.rateLimits[key]; !exists {
+				// Hard cap fallback: reject new keys instead of wiping active budgets.
+				return false
+			}
 		}
 	}
 	times := a.rateLimits[key]
@@ -160,6 +259,7 @@ type flow struct {
 	Provider    string    `json:"provider,omitempty"`
 	Email       string    `json:"-"`
 	Reported    bool      `json:"-"`
+	Resetting   bool      `json:"-"`
 	Owner       string    `json:"-"`
 	Verifier    string    `json:"-"`
 	State       string    `json:"-"`
@@ -171,11 +271,13 @@ type flow struct {
 	ID          string    `json:"device_auth_id,omitempty"`
 	Code        string    `json:"user_code,omitempty"`
 	AuthURL     string    `json:"auth_url,omitempty"`
+	Prefilled   bool      `json:"prefilled,omitempty"`
 	Destination string    `json:"destination,omitempty"`
 	Lease       string    `json:"lease,omitempty"`
 	Until       time.Time `json:"until"`
 	PollUntil   time.Time `json:"poll_until"`
 	Expires     time.Time `json:"expires"`
+	ServerNow   time.Time `json:"now,omitempty"`
 	Interval    int       `json:"interval"`
 	Finished    time.Time `json:"-"`
 }
@@ -201,8 +303,17 @@ type app struct {
 	device           *Device
 	management       *Management
 	adopt            sync.Mutex
-	wg               sync.WaitGroup
-	saveDone         <-chan struct{}
+	activeWork       int
+	workIdle         chan struct{}
+}
+
+func snapshotFlow(s *flow, now time.Time, includeLease bool) flow {
+	out := *s
+	out.ServerNow = now.UTC()
+	if !includeLease {
+		out.Lease = ""
+	}
+	return out
 }
 
 func setSecurityHeaders(w http.ResponseWriter, connectSrc string) {
@@ -214,18 +325,23 @@ func setSecurityHeaders(w http.ResponseWriter, connectSrc string) {
 }
 
 func (a *app) serveStatic(w http.ResponseWriter, r *http.Request) {
+	writeBody := func(body string) {
+		if r.Method != http.MethodHead {
+			_, _ = io.WriteString(w, body)
+		}
+	}
 	switch r.URL.Path {
 	case "/":
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		io.WriteString(w, landingPage(a.operatorName))
+		writeBody(landingPage(a.operatorName))
 		return
 	case "/enroll.css":
 		w.Header().Set("Content-Type", "text/css; charset=utf-8")
-		io.WriteString(w, stylesheet)
+		writeBody(stylesheet)
 		return
 	case "/app.js":
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
-		io.WriteString(w, script)
+		writeBody(script)
 		return
 	}
 	trimmed := strings.TrimPrefix(r.URL.Path, "/")
@@ -237,36 +353,35 @@ func (a *app) serveStatic(w http.ResponseWriter, r *http.Request) {
 		if p, ok := providerByID(strings.TrimSuffix(trimmed, "/")); ok {
 			setSecurityHeaders(w, p.ConnectSrc)
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			io.WriteString(w, providerPage(p, a.operatorName))
+			writeBody(providerPage(p, a.operatorName))
 			return
 		}
 	}
 	sessionError(w, 404, "not_found", "Unknown page.")
 }
 
-// launchExchange runs an upstream token exchange in the background without
-// holding a.adopt; a.adopt is acquired only after the provider issues a valid token.
+// launchExchange runs an upstream token exchange and serialized adoption under a
+// bounded slot (held through adoption so queued saves cannot grow unboundedly).
 // Caller holds a.mu.
-func (a *app) launchExchange(s *flow, releaseSlot func(), fn func(context.Context, func())) {
+func (a *app) launchExchange(s *flow, releaseSlot func(), fn func(context.Context)) {
 	s.Status = "saving"
-	s.ID, s.Code, s.Lease, s.AuthURL, s.Verifier, s.State, s.DeviceID = "", "", "", "", "", "", ""
-	s.PollUntil = time.Time{}
-	a.wg.Add(1)
+	s.clearTransient()
+	a.trackWork()
 	go func() {
-		defer a.wg.Done()
+		defer a.finishWork()
 		defer releaseSlot()
-		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		fn(ctx, releaseSlot)
+		fn(ctx)
 	}()
 }
 
 // handleKimiPoll performs one server-side Kimi device-token check without holding
-// a.adopt, using a bounded poll slot and a.wg so unapproved polls never block
-// saves across providers and shutdown/quiesce still drains cleanly.
+// a.adopt, using a bounded poll slot and tracked work so unapproved polls never
+// block saves across providers and shutdown/quiesce still drains cleanly.
 // Caller holds a.mu; this function always releases a.mu before returning.
-func (a *app) handleKimiPoll(w http.ResponseWriter, r *http.Request, s *flow, now time.Time) {
-	if !a.allowRate("up:"+clientKey(r), now, 30, time.Minute) {
+func (a *app) handleKimiPoll(w http.ResponseWriter, _ *http.Request, s *flow, now time.Time) {
+	if !a.allowRate("poll:"+s.Owner, now, 15, time.Minute) {
 		a.mu.Unlock()
 		sessionError(w, 429, "rate_limited", "Too many sign-in checks. Wait a moment and try again.")
 		return
@@ -283,47 +398,80 @@ func (a *app) handleKimiPoll(w http.ResponseWriter, r *http.Request, s *flow, no
 	s.Lease = lease
 	s.Until = now.Add(time.Duration(s.Interval) * time.Second)
 	s.PollUntil = now.Add(20 * time.Second)
-	a.wg.Add(1)
+	a.trackWork()
 	a.mu.Unlock()
 
-	pollCtx, cancel := context.WithTimeout(r.Context(), 7*time.Second)
+	// Detached bounded context so a tab reload or disconnect cannot abort an
+	// already-started token check and drop an approved credential.
+	pollCtx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
 	res, err := a.device.pollKimiOnce(pollCtx, deviceCode, deviceID)
 	cancel()
 	releaseSlot()
 
 	a.mu.Lock()
+	after := time.Now()
+	// If the session moved out of waiting/lease while we polled, never overwrite it
+	// unless Kimi already issued a token (handled below only while still waiting).
 	if s.Status != "waiting" || s.Lease != lease {
-		out := *s
-		out.Lease = ""
+		out := snapshotFlow(s, after, false)
 		a.mu.Unlock()
-		a.wg.Done()
+		a.finishWork()
 		respond(w, out)
 		return
 	}
-	after := time.Now()
 	if err != nil {
 		s.Status = "error"
 		s.Message = "Checking Kimi device approval failed: " + safeReason(err) + "."
 		s.Finished = after
-		s.ID, s.Code, s.Lease, s.DeviceID, s.AuthURL = "", "", "", "", ""
-		s.PollUntil = time.Time{}
+		s.clearTransient()
 		a.notify(s, "enrollment")
-		out := *s
-		out.Lease = ""
+		out := snapshotFlow(s, after, false)
 		a.mu.Unlock()
-		a.wg.Done()
+		a.finishWork()
 		respond(w, out)
 		return
 	}
-	if res.Expired {
-		s.Status = "expired"
-		s.ID, s.Code, s.Lease, s.DeviceID, s.AuthURL = "", "", "", "", ""
-		s.PollUntil = time.Time{}
-		a.notify(s, "enrollment")
-		out := *s
-		out.Lease = ""
+	if res.Token != nil {
+		// Approval succeeded; commit even if s.Expires ticked past during this poll.
+		s.Status = "saving"
+		s.clearTransient()
+		tok := res.Token
+		go func() {
+			defer a.finishWork()
+			a.commitWithAdopt(s, enrolledCredential{
+				Provider:    "kimi",
+				Account:     tok.AccountID,
+				MatchEmail:  "",
+				NotifyEmail: "",
+				Tag:         tok.Note,
+				Payload:     tok,
+			})
+		}()
+		out := snapshotFlow(s, after, false)
 		a.mu.Unlock()
-		a.wg.Done()
+		respond(w, out)
+		return
+	}
+	if res.Denied {
+		s.Status = "error"
+		s.Message = "Sign-in was denied on Kimi."
+		s.Finished = after
+		s.clearTransient()
+		a.notify(s, "enrollment")
+		out := snapshotFlow(s, after, false)
+		a.mu.Unlock()
+		a.finishWork()
+		respond(w, out)
+		return
+	}
+	if res.Expired || !after.Before(s.Expires) {
+		s.Status = "expired"
+		s.Finished = after
+		s.clearTransient()
+		a.notify(s, "enrollment")
+		out := snapshotFlow(s, after, false)
+		a.mu.Unlock()
+		a.finishWork()
 		respond(w, out)
 		return
 	}
@@ -331,38 +479,17 @@ func (a *app) handleKimiPoll(w http.ResponseWriter, r *http.Request, s *flow, no
 		if res.SlowDown {
 			s.Interval += 5
 		}
-		s.Until = after.Add(time.Duration(s.Interval) * time.Second)
-		s.Lease = ""
-		s.PollUntil = time.Time{}
-		out := *s
-		out.Lease = ""
-		a.mu.Unlock()
-		a.wg.Done()
-		respond(w, out)
-		return
-	}
-	if res.Token != nil {
-		s.Status = "saving"
-		s.ID, s.Code, s.Lease, s.DeviceID, s.AuthURL = "", "", "", "", ""
-		s.PollUntil = time.Time{}
-		tok := res.Token
-		go func() {
-			defer a.wg.Done()
-			ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-			defer cancel()
-			a.commitWithAdopt(ctx, s, "kimi", tok.AccountID, "", tok)
-		}()
-		out := *s
-		out.Lease = ""
-		a.mu.Unlock()
-		respond(w, out)
-		return
+		delay := s.Interval
+		if res.RetryAfter > delay {
+			delay = res.RetryAfter
+		}
+		s.Until = after.Add(time.Duration(delay) * time.Second)
 	}
 	s.Lease = ""
 	s.PollUntil = time.Time{}
-	out := *s
+	out := snapshotFlow(s, after, false)
 	a.mu.Unlock()
-	a.wg.Done()
+	a.finishWork()
 	respond(w, out)
 }
 
@@ -375,7 +502,7 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		sessionError(w, 503, "service_updating", "Service is updating. Check sign-in status shortly; do not start another sign-in while saving.")
 		return
 	}
-	if r.Method == "GET" {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		a.serveStatic(w, r)
 		return
 	}
@@ -396,7 +523,7 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	var in struct {
 		CSRF, Lease, ID, Code, AuthorizationCode, Verifier string
-		VerificationURL, DeviceID                          string
+		VerificationURL, VerificationURI, DeviceID         string
 		Interval                                           int
 		Stage                                              string
 		Consent                                            bool
@@ -431,6 +558,11 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// Missing state cannot validate the old CSRF. Exact Origin + JSON still
 		// protect this explicit recovery action; it never imports credentials.
 		if s != nil {
+			if s.Resetting {
+				a.mu.Unlock()
+				sessionError(w, 409, "session_active", "A session reset is already in progress.")
+				return
+			}
 			if in.CSRF != s.CSRF {
 				a.mu.Unlock()
 				sessionError(w, 409, "session_changed", "Another tab changed the sign-in session. Checking its current status.")
@@ -441,36 +573,70 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				sessionError(w, 409, "session_active", "This sign-in cannot be reset. Check its status; contact the operator if review is needed.")
 				return
 			}
-		}
-		if s == nil && len(a.sessions) >= 2048 && !a.evictIdleSession() {
-			a.mu.Unlock()
-			sessionError(w, 503, "busy", "Service is busy. Try again shortly.")
-			return
-		}
-		// Never wait for adoption while holding mu: save publishes under mu.
-		if !a.adopt.TryLock() {
-			a.mu.Unlock()
-			sessionError(w, 409, "save_busy", "A save is still running. Check status before resetting.")
-			return
+			s.Resetting = true
+		} else {
+			if !a.allowRate("sess:"+clientKey(r), now, 60, time.Minute) {
+				a.mu.Unlock()
+				sessionError(w, 429, "rate_limited", "Too many sign-in sessions started. Wait a moment and try again.")
+				return
+			}
+			if len(a.sessions) >= 2048 && !a.hasIdleSession() {
+				a.mu.Unlock()
+				sessionError(w, 503, "busy", "Service is busy. Try again shortly.")
+				return
+			}
 		}
 		owner := ""
+		cookieVal := ""
 		if cookie != nil {
-			owner = pendingOwner(cookie.Value)
+			cookieVal = cookie.Value
+			owner = pendingOwner(cookieVal)
+		}
+		a.mu.Unlock()
+
+		// Never perform filesystem cleanup under a.mu or block waiting on adoption.
+		if !a.adopt.TryLock() {
+			if s != nil {
+				a.mu.Lock()
+				s.Resetting = false
+				a.mu.Unlock()
+			}
+			sessionError(w, 409, "save_busy", "A save is still running. Check status before resetting.")
+			return
 		}
 		var err error
 		if owner != "" {
 			err = a.device.cleanupPendingPrefix(now, owner, p.FilePrefix)
 		}
 		a.adopt.Unlock()
+
+		a.mu.Lock()
+		if s != nil {
+			s.Resetting = false
+		}
 		if err != nil {
 			a.mu.Unlock()
 			sessionError(w, 500, "cleanup_failed", "Could not clear local pending credentials. Ask the operator to check storage before retrying.")
 			return
 		}
-		if cookie != nil {
-			delete(a.sessions, cookie.Value)
+		if a.closing {
+			a.mu.Unlock()
+			sessionError(w, 503, "service_updating", "Service is updating. Check sign-in status shortly; do not start another sign-in while saving.")
+			return
 		}
-		s = a.newSession(w, now, p)
+		if s != nil {
+			if a.sessions[cookieVal] != s {
+				a.mu.Unlock()
+				sessionError(w, 409, "session_changed", "Another tab changed the sign-in session. Checking its current status.")
+				return
+			}
+			delete(a.sessions, cookieVal)
+		} else if len(a.sessions) >= 2048 && !a.evictIdleSession() {
+			a.mu.Unlock()
+			sessionError(w, 503, "busy", "Service is busy. Try again shortly.")
+			return
+		}
+		s = a.newSession(w, time.Now(), p)
 	} else if action == "/session" {
 		if s == nil {
 			if cookie != nil {
@@ -526,8 +692,7 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					s.Destination = p.Destination
 					s.Status = "waiting"
 				} else {
-					out := *s
-					out.Lease = ""
+					out := snapshotFlow(s, now, false)
 					a.mu.Unlock()
 					respond(w, out)
 					return
@@ -549,8 +714,7 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if s.Status == "waiting" && in.ID == s.ID && in.Code == s.Code {
-				out := *s
-				out.Lease = ""
+				out := snapshotFlow(s, now, false)
 				a.mu.Unlock()
 				respond(w, out)
 				return
@@ -566,17 +730,30 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					sessionError(w, 400, "invalid_request", "Invalid device identifier.")
 					return
 				}
-				dest := strings.TrimSpace(in.VerificationURL)
-				if dest != "" && !validKimiVerificationURL(dest) {
+				completeURL := strings.TrimSpace(in.VerificationURL)
+				manualURI := strings.TrimSpace(in.VerificationURI)
+				if completeURL != "" && !validKimiVerificationURL(completeURL) {
 					a.mu.Unlock()
 					sessionError(w, 400, "invalid_request", "Invalid verification URL.")
 					return
 				}
+				if manualURI != "" && !validKimiVerificationURL(manualURI) {
+					a.mu.Unlock()
+					sessionError(w, 400, "invalid_request", "Invalid verification URI.")
+					return
+				}
 				s.DeviceID = in.DeviceID
-				if dest != "" {
-					s.AuthURL = dest
-					s.Destination = dest
+				if completeURL != "" {
+					s.AuthURL = completeURL
+					s.Prefilled = true
+					s.Destination = displayOriginPath(completeURL, p.Destination)
+				} else if manualURI != "" {
+					s.AuthURL = manualURI
+					s.Prefilled = false
+					s.Destination = displayOriginPath(manualURI, p.Destination)
 				} else {
+					s.AuthURL = ""
+					s.Prefilled = false
 					s.Destination = p.Destination
 				}
 			}
@@ -594,22 +771,14 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.Until = now.Add(time.Duration(s.Interval) * time.Second)
 		case "/poll":
 			if p.Mode == modePKCEPaste {
-				out := *s
-				out.Lease = ""
+				out := snapshotFlow(s, now, false)
 				a.mu.Unlock()
 				respond(w, out)
 				return
 			}
 			if s.Status != "waiting" || now.Before(s.Until) || s.Lease != "" {
-				if s.Status == "waiting" && s.Lease != "" && now.After(s.PollUntil) {
-					s.Status = "error"
-					s.Message = "The last sign-in check could not be confirmed. Reset before trying again."
-					s.Finished = now
-					s.ID, s.Code, s.Lease, s.DeviceID = "", "", "", ""
-					s.PollUntil = time.Time{}
-				}
-				out := *s
-				out.Lease = ""
+				a.expireStalePollLease(s, now)
+				out := snapshotFlow(s, now, false)
 				a.mu.Unlock()
 				respond(w, out)
 				return
@@ -635,13 +804,12 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.PollUntil = time.Time{}
 		case "/approved":
 			if s.Status == "saving" || s.Status == "verifying" || s.Status == "complete" || s.Status == "operator-review" || s.Status == "duplicate" {
-				out := *s
-				out.Lease = ""
+				out := snapshotFlow(s, now, false)
 				a.mu.Unlock()
 				respond(w, out)
 				return
 			}
-			if !a.allowRate("up:"+clientKey(r), now, 30, time.Minute) {
+			if !a.allowRate("ap:"+s.Owner, now, 10, time.Minute) || !a.allowRate("up:"+clientKey(r), now, 120, time.Minute) {
 				a.mu.Unlock()
 				sessionError(w, 429, "rate_limited", "Too many sign-in attempts. Wait a moment and try again.")
 				return
@@ -675,9 +843,9 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 				verifier := s.Verifier
 				if p.ID == "claude" {
-					a.launchExchange(s, releaseSlot, func(ctx context.Context, rel func()) { a.exchangeClaude(ctx, s, code, state, verifier, rel) })
+					a.launchExchange(s, releaseSlot, func(ctx context.Context) { a.exchangeClaude(ctx, s, code, state, verifier) })
 				} else {
-					a.launchExchange(s, releaseSlot, func(ctx context.Context, rel func()) { a.exchangeDevin(ctx, s, code, verifier, rel) })
+					a.launchExchange(s, releaseSlot, func(ctx context.Context) { a.exchangeDevin(ctx, s, code, verifier) })
 				}
 			} else if p.Mode == modeDeviceBrowser {
 				if s.Status != "waiting" || s.Lease == "" || in.Lease != s.Lease || now.After(s.pollDeadline()) || in.AuthorizationCode == "" || in.Verifier == "" {
@@ -692,7 +860,7 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				code, verifier := in.AuthorizationCode, in.Verifier
-				a.launchExchange(s, releaseSlot, func(ctx context.Context, rel func()) { a.exchangeCodex(ctx, s, code, verifier, rel) })
+				a.launchExchange(s, releaseSlot, func(ctx context.Context) { a.exchangeCodex(ctx, s, code, verifier) })
 			} else {
 				a.mu.Unlock()
 				sessionError(w, 409, "stale_approval", "This approval is no longer current.")
@@ -708,9 +876,10 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.Status = "error"
 			s.Message = "Browser reported a device " + in.Stage + " failure."
 			s.Finished = now
-			s.ID, s.Code, s.Lease, s.DeviceID = "", "", "", ""
+			s.clearTransient()
 			a.notify(s, "client_failure")
 		case "/status":
+			a.expireStalePollLease(s, now)
 		default:
 			a.mu.Unlock()
 			sessionError(w, 404, "not_found", "Unknown sign-in endpoint.")
@@ -718,10 +887,7 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// Never hand another tab a live lease via status/resume.
-	out := *s
-	if action != "/start" && action != "/poll" {
-		out.Lease = ""
-	}
+	out := snapshotFlow(s, time.Now(), action == "/start" || action == "/poll")
 	a.mu.Unlock()
 	respond(w, out)
 }

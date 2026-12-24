@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -50,8 +52,17 @@ func TestLandingAndProviderRoutes(t *testing.T) {
 
 func TestClaudeEnrollmentFlow(t *testing.T) {
 	a := testApp(t)
+	var mu sync.Mutex
 	var uploaded claudeToken
 	var uploadedName string
+	var bgErr error
+	setErr := func(err error) {
+		mu.Lock()
+		if bgErr == nil {
+			bgErr = err
+		}
+		mu.Unlock()
+	}
 	a.device.HTTP = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
 		switch r.URL.String() {
 		case claudeTokenURL:
@@ -59,33 +70,44 @@ func TestClaudeEnrollmentFlow(t *testing.T) {
 			raw, _ := io.ReadAll(r.Body)
 			_ = json.Unmarshal(raw, &body)
 			if body["redirect_uri"] != claudeRedirectURI || body["client_id"] != claudeClientID || body["code"] != "auth-code-123" || body["code_verifier"] == "" {
-				t.Fatalf("unexpected claude token request: %v", body)
+				err := fmt.Errorf("unexpected claude token request: %v", body)
+				setErr(err)
+				return nil, err
 			}
 			return response(`{"access_token":"cl-access","refresh_token":"cl-refresh","expires_in":3600}`), nil
 		case claudeProfileURL:
 			if r.Header.Get("Authorization") != "Bearer cl-access" {
-				t.Fatalf("missing bearer on profile")
+				err := fmt.Errorf("missing bearer on profile")
+				setErr(err)
+				return nil, err
 			}
 			return response(`{"account":{"uuid":"acc-uuid-1","email":"claude@example.com"},"organization":{"uuid":"org-1","name":"Org One"}}`), nil
 		default:
-			t.Fatalf("unexpected upstream URL: %s", r.URL.String())
-			return nil, nil
+			err := fmt.Errorf("unexpected upstream URL: %s", r.URL.String())
+			setErr(err)
+			return nil, err
 		}
 	})}
 	a.management = NewManagement("https://private.example", "admin-secret")
 	gets := 0
 	a.management.HTTP.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
 		if r.Method == "POST" {
+			mu.Lock()
 			uploadedName = r.URL.Query().Get("name")
 			raw, _ := io.ReadAll(r.Body)
 			_ = json.Unmarshal(raw, &uploaded)
+			mu.Unlock()
 			return response(`{"status":"ok"}`), nil
 		}
 		gets++
 		if gets == 1 {
 			return response(`{"files":[]}`), nil
 		}
-		return response(fmt.Sprintf(`{"files":[{"name":%q,"type":"claude","account_uuid":"acc-uuid-1","email":"claude@example.com","source":"file","adopted":true}]}`, uploadedName)), nil
+		// Match real CPA v8.0.63 inventory: omits account_uuid, exposes email/label/note.
+		mu.Lock()
+		name, note := uploadedName, uploaded.Note
+		mu.Unlock()
+		return response(fmt.Sprintf(`{"files":[{"name":%q,"type":"claude","provider":"claude","email":"claude@example.com","label":"claude@example.com","note":%q,"source":"file","adopted":true}]}`, name, note)), nil
 	})
 
 	w := request(a, "/claude/session", map[string]any{}, nil, a.origin)
@@ -125,13 +147,16 @@ func TestClaudeEnrollmentFlow(t *testing.T) {
 	if w.Code != 200 {
 		t.Fatal(w.Body.String())
 	}
-	a.wg.Wait()
+	_ = a.waitWork(context.Background())
+	if bgErr != nil {
+		t.Fatal(bgErr)
+	}
 	w = request(a, "/claude/status", map[string]any{"CSRF": s.CSRF}, c, a.origin)
 	_ = json.Unmarshal(w.Body.Bytes(), &s)
 	if s.Status != "complete" {
 		t.Fatalf("expected complete, got %+v", s)
 	}
-	if uploaded.Type != "claude" || uploaded.Email != "claude@example.com" || uploaded.AccountUUID != "acc-uuid-1" || len(uploaded.DeviceIDs) != 1 {
+	if uploaded.Type != "claude" || uploaded.Email != "claude@example.com" || uploaded.AccountUUID != "acc-uuid-1" || len(uploaded.DeviceIDs) != 1 || !strings.HasPrefix(uploaded.Note, "cpa-enroll:v1:") {
 		t.Fatalf("unexpected uploaded claude credential: %+v", uploaded)
 	}
 	entries, _ := os.ReadDir(a.device.Dir)
@@ -142,37 +167,45 @@ func TestClaudeEnrollmentFlow(t *testing.T) {
 
 func TestKimiEnrollmentFlow(t *testing.T) {
 	a := testApp(t)
+	var mu sync.Mutex
 	var uploaded kimiToken
 	var uploadedName string
 	pollCount := 0
 	a.device.HTTP = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
 		if r.URL.String() != kimiTokenURL {
-			t.Fatalf("unexpected kimi URL: %s", r.URL.String())
+			return nil, fmt.Errorf("unexpected kimi URL: %s", r.URL.String())
 		}
 		if r.Header.Get("X-Msh-Device-Id") != "0123456789abcdef0123456789abcdef" {
-			t.Fatalf("missing device id header")
+			return nil, fmt.Errorf("missing device id header")
 		}
 		pollCount++
 		if pollCount == 1 {
 			// Kimi returns HTTP 200 with {"error":"authorization_pending"} while waiting.
 			return response(`{"error":"authorization_pending"}`), nil
 		}
-		return response(`{"access_token":"km-access","refresh_token":"km-refresh","token_type":"Bearer","expires_in":3600,"scope":"kimi-code"}`), nil
+		jwtPayload := "eyJzdWIiOiJraW1pLXVzZXItOTkifQ" // {"sub":"kimi-user-99"}
+		return response(`{"access_token":"hdr.` + jwtPayload + `.sig","refresh_token":"km-refresh","token_type":"Bearer","expires_in":3600,"scope":"kimi-code"}`), nil
 	})}
 	a.management = NewManagement("https://private.example", "admin-secret")
 	gets := 0
 	a.management.HTTP.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
 		if r.Method == "POST" {
+			mu.Lock()
 			uploadedName = r.URL.Query().Get("name")
 			raw, _ := io.ReadAll(r.Body)
 			_ = json.Unmarshal(raw, &uploaded)
+			mu.Unlock()
 			return response(`{"status":"ok"}`), nil
 		}
 		gets++
 		if gets == 1 {
 			return response(`{"files":[]}`), nil
 		}
-		return response(fmt.Sprintf(`{"files":[{"name":%q,"type":"kimi","device_id":"0123456789abcdef0123456789abcdef","source":"file","adopted":true}]}`, uploadedName)), nil
+		// Match real CPA v8.0.63 inventory: omits account_id and device_id, exposes note.
+		mu.Lock()
+		name, note := uploadedName, uploaded.Note
+		mu.Unlock()
+		return response(fmt.Sprintf(`{"files":[{"name":%q,"type":"kimi","provider":"kimi","label":"kimi","note":%q,"source":"file","adopted":true}]}`, name, note)), nil
 	})
 
 	w := request(a, "/kimi/session", map[string]any{}, nil, a.origin)
@@ -202,6 +235,10 @@ func TestKimiEnrollmentFlow(t *testing.T) {
 	if w.Code != 200 {
 		t.Fatal(w.Body.String())
 	}
+	_ = json.Unmarshal(w.Body.Bytes(), &s)
+	if !s.Prefilled || s.Destination != "https://auth.kimi.com/device" {
+		t.Fatalf("expected prefilled display destination without query code, got %+v", s)
+	}
 
 	// First poll: pending (HTTP 200 authorization_pending) must NOT hold a.adopt.
 	a.sessions[c.Value].Until = time.Now().Add(-time.Second)
@@ -222,49 +259,67 @@ func TestKimiEnrollmentFlow(t *testing.T) {
 	if w.Code != 200 {
 		t.Fatal(w.Body.String())
 	}
-	a.wg.Wait()
+	_ = a.waitWork(context.Background())
 	w = request(a, "/kimi/status", map[string]any{"CSRF": s.CSRF}, c, a.origin)
 	_ = json.Unmarshal(w.Body.Bytes(), &s)
 	if s.Status != "complete" {
 		t.Fatalf("expected complete, got %+v", s)
 	}
-	if uploaded.Type != "kimi" || uploaded.AccessToken != "km-access" || uploaded.BaseURL != kimiAPIBaseURL {
+	if uploaded.Type != "kimi" || !strings.HasPrefix(uploaded.AccessToken, "hdr.") || uploaded.BaseURL != kimiAPIBaseURL || !strings.HasPrefix(uploaded.Note, "cpa-enroll:v1:") {
 		t.Fatalf("unexpected uploaded kimi credential: %+v", uploaded)
 	}
 }
 
 func TestDevinEnrollmentFlow(t *testing.T) {
 	a := testApp(t)
+	var mu sync.Mutex
 	var uploaded devinToken
 	var uploadedName string
+	var bgErr error
+	setErr := func(err error) {
+		mu.Lock()
+		if bgErr == nil {
+			bgErr = err
+		}
+		mu.Unlock()
+	}
 	a.device.HTTP = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
 		switch r.URL.String() {
 		case devinTokenURL:
 			return response(`{"token":"eyJhbGciOiJIUzI1NiJ9.payload.sig"}`), nil
 		case devinSelfURL:
 			if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer "+devinTokenPrefix) {
-				t.Fatalf("missing devin token prefix in self call: %s", r.Header.Get("Authorization"))
+				err := fmt.Errorf("missing devin token prefix in self call: %s", r.Header.Get("Authorization"))
+				setErr(err)
+				return nil, err
 			}
 			return response(`{"user_name":"alice","user_id":"usr-42","org_id":"org-9"}`), nil
 		default:
-			t.Fatalf("unexpected devin URL: %s", r.URL.String())
-			return nil, nil
+			err := fmt.Errorf("unexpected devin URL: %s", r.URL.String())
+			setErr(err)
+			return nil, err
 		}
 	})}
 	a.management = NewManagement("https://private.example", "admin-secret")
 	gets := 0
 	a.management.HTTP.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
 		if r.Method == "POST" {
+			mu.Lock()
 			uploadedName = r.URL.Query().Get("name")
 			raw, _ := io.ReadAll(r.Body)
 			_ = json.Unmarshal(raw, &uploaded)
+			mu.Unlock()
 			return response(`{"status":"ok"}`), nil
 		}
 		gets++
 		if gets == 1 {
 			return response(`{"files":[]}`), nil
 		}
-		return response(fmt.Sprintf(`{"files":[{"name":%q,"type":"devin","user_id":"usr-42","user_name":"alice","source":"file","adopted":true}]}`, uploadedName)), nil
+		// Match real CPA v8.0.63 inventory: omits user_id and user_name, exposes note.
+		mu.Lock()
+		name, note := uploadedName, uploaded.Note
+		mu.Unlock()
+		return response(fmt.Sprintf(`{"files":[{"name":%q,"type":"devin","provider":"devin","label":"devin","note":%q,"source":"file","adopted":true}]}`, name, note)), nil
 	})
 
 	w := request(a, "/devin/session", map[string]any{}, nil, a.origin)
@@ -282,14 +337,20 @@ func TestDevinEnrollmentFlow(t *testing.T) {
 	if w.Code != 200 {
 		t.Fatal(w.Body.String())
 	}
-	a.wg.Wait()
+	_ = a.waitWork(context.Background())
+	if bgErr != nil {
+		t.Fatal(bgErr)
+	}
 	w = request(a, "/devin/status", map[string]any{"CSRF": s.CSRF}, c, a.origin)
 	_ = json.Unmarshal(w.Body.Bytes(), &s)
 	if s.Status != "complete" {
 		t.Fatalf("expected complete, got %+v", s)
 	}
-	if uploaded.Type != "devin" || !strings.HasPrefix(uploaded.SessionToken, devinTokenPrefix) || uploaded.UserID != "usr-42" || uploaded.BaseURL != devinServerBaseURL {
+	if uploaded.Type != "devin" || !strings.HasPrefix(uploaded.SessionToken, devinTokenPrefix) || uploaded.UserID != "usr-42" || uploaded.BaseURL != devinServerBaseURL || !strings.HasPrefix(uploaded.Note, "cpa-enroll:v1:") {
 		t.Fatalf("unexpected uploaded devin credential: %+v", uploaded)
+	}
+	if a.sessions[c.Value].Email != "" {
+		t.Fatalf("devin username must not be emitted as notification email: %q", a.sessions[c.Value].Email)
 	}
 }
 
@@ -353,8 +414,208 @@ func TestKimiDuplicateUsesVerifiedAccountIdentity(t *testing.T) {
 	if id1 != "kimi-sub-kimi-user-42" || id1 != id2 {
 		t.Fatalf("expected stable kimi sub identity, got %q and %q", id1, id2)
 	}
-	cred := enrollmentCredential{credentialIdentity: credentialIdentity{Type: "kimi", Account: id1, DeviceID: "old-device"}}
-	if !sameCredential("kimi", id2, "", cred) {
-		t.Fatal("same kimi account with different device_id was not detected as duplicate")
+	tag := enrollmentTag("kimi", id1)
+	// Real CPA v8.0.63 inventory omits account_id and device_id, exposing note.
+	cred := enrollmentCredential{credentialIdentity: credentialIdentity{Type: "kimi", Provider: "kimi", Label: "kimi", Note: tag}}
+	if !sameCredential("kimi", id2, "", enrollmentTag("kimi", id2), cred) {
+		t.Fatal("same kimi account with different device_id was not detected as duplicate via CPA note tag")
+	}
+	// Legacy inventory fixture with account_id also still matches.
+	legacy := enrollmentCredential{credentialIdentity: credentialIdentity{Type: "kimi", Account: id1, DeviceID: "old-device"}}
+	if !sameCredential("kimi", id2, "", "", legacy) {
+		t.Fatal("same kimi account with legacy account_id was not detected as duplicate")
+	}
+}
+
+func TestDevinMissingProfileRoutesToOperatorReview(t *testing.T) {
+	a := testApp(t)
+	a.device.HTTP = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.URL.String() == devinTokenURL {
+			return response(`{"token":"eyJhbGciOiJIUzI1NiJ9.payload.sig"}`), nil
+		}
+		return &http.Response{StatusCode: 503, Body: http.NoBody, Header: make(http.Header)}, nil
+	})}
+	uploads := 0
+	a.management = NewManagement("https://private.example", "admin-secret")
+	a.management.HTTP.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		uploads++
+		return response(`{"files":[]}`), nil
+	})
+	w := request(a, "/devin/session", map[string]any{}, nil, a.origin)
+	c := w.Result().Cookies()[0]
+	var s flow
+	_ = json.Unmarshal(w.Body.Bytes(), &s)
+	_ = request(a, "/devin/start", map[string]any{"CSRF": s.CSRF, "Consent": true}, c, a.origin)
+	w = request(a, "/devin/approved", map[string]any{"CSRF": s.CSRF, "AuthorizationCode": "code-1"}, c, a.origin)
+	if w.Code != 200 {
+		t.Fatal(w.Body.String())
+	}
+	_ = a.waitWork(context.Background())
+	w = request(a, "/devin/status", map[string]any{"CSRF": s.CSRF}, c, a.origin)
+	_ = json.Unmarshal(w.Body.Bytes(), &s)
+	if s.Status != "operator-review" || uploads != 0 {
+		t.Fatalf("expected operator-review with 0 uploads, got %+v uploads=%d", s, uploads)
+	}
+}
+
+func TestPendingAndUploadFilenamesAreIsolated(t *testing.T) {
+	// Even if a misconfigured state_dir contained an uploaded CPA credential file,
+	// pending cleanup and adoption removal must never touch it.
+	a := testApp(t)
+	adoptedFile := "kimi-cpa-" + nonce() + ".json"
+	if err := os.WriteFile(filepath.Join(a.device.Dir, adoptedFile), []byte(`{"type":"kimi"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Hour)
+	_ = os.Chtimes(filepath.Join(a.device.Dir, adoptedFile), old, old)
+	if err := a.device.cleanupPending(time.Now(), ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(a.device.Dir, adoptedFile)); err != nil {
+		t.Fatalf("pending cleanup deleted uploaded CPA filename: %v", err)
+	}
+	// Pending duplicate check ignores unrelated corrupt provider files and uploaded CPA files.
+	corruptClaude := "claude-enroll-" + nonce() + ".pending.json"
+	if err := os.WriteFile(filepath.Join(a.device.Dir, corruptClaude), []byte(`not-json`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.device.checkPendingFor("kimi", "", "kimi-sub-1", "", enrollmentTag("kimi", "kimi-sub-1")); err != nil {
+		t.Fatalf("corrupt claude pending file blocked kimi: %v", err)
+	}
+}
+
+func TestKimiManualVerificationURIAndRetryAfterAndDenied(t *testing.T) {
+	a := testApp(t)
+	calls := 0
+	a.device.HTTP = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		calls++
+		if calls == 1 {
+			res := response(`{"error":"slow_down"}`)
+			res.StatusCode = 429
+			res.Header.Set("Retry-After", "18")
+			return res, nil
+		}
+		return response(`{"error":"access_denied"}`), nil
+	})}
+	w := request(a, "/kimi/session", map[string]any{}, nil, a.origin)
+	c := w.Result().Cookies()[0]
+	var s flow
+	_ = json.Unmarshal(w.Body.Bytes(), &s)
+	w = request(a, "/kimi/start", map[string]any{"CSRF": s.CSRF, "Consent": true}, c, a.origin)
+	_ = json.Unmarshal(w.Body.Bytes(), &s)
+	w = request(a, "/kimi/created", map[string]any{
+		"CSRF": s.CSRF, "Lease": s.Lease, "ID": "dev-1", "Code": "MANU-1234",
+		"DeviceID": "0123456789abcdef0123456789abcdef", "VerificationURI": "https://auth.kimi.com/device", "Interval": 5,
+	}, c, a.origin)
+	if w.Code != 200 {
+		t.Fatal(w.Body.String())
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &s)
+	if s.Prefilled || s.AuthURL != "https://auth.kimi.com/device" || s.Destination != "https://auth.kimi.com/device" {
+		t.Fatalf("manual verification URI mishandled: %+v", s)
+	}
+	a.sessions[c.Value].Until = time.Now().Add(-time.Second)
+	w = request(a, "/kimi/poll", map[string]any{"CSRF": s.CSRF}, c, a.origin)
+	if w.Code != 200 {
+		t.Fatal(w.Body.String())
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &s)
+	if d := time.Until(s.Until); d < 15*time.Second {
+		t.Fatalf("expected Retry-After >=18s honored, got %v", d)
+	}
+	a.sessions[c.Value].Until = time.Now().Add(-time.Second)
+	w = request(a, "/kimi/poll", map[string]any{"CSRF": s.CSRF}, c, a.origin)
+	var denied flow
+	_ = json.Unmarshal(w.Body.Bytes(), &denied)
+	if denied.Status != "error" || !strings.Contains(denied.Message, "denied") || denied.Destination != "" || denied.AuthURL != "" || denied.Code != "" {
+		t.Fatalf("expected denied error with cleared transient fields, got %+v", denied)
+	}
+}
+
+func TestAdoptionVerificationRequiresProviderAndIdentity(t *testing.T) {
+	cred := enrolledCredential{
+		Provider: "kimi",
+		Account:  "kimi-sub-1",
+		Tag:      enrollmentTag("kimi", "kimi-sub-1"),
+	}
+	wrongProvider := enrollmentCredential{Name: "kimi-cpa-abc.json", Source: "file", Adopted: true, credentialIdentity: credentialIdentity{Type: "claude", Note: cred.Tag}}
+	if adoptedCredentialMatches("kimi", "kimi-cpa-abc.json", cred, wrongProvider) {
+		t.Fatal("accepted adoption with wrong provider")
+	}
+	wrongTag := enrollmentCredential{Name: "kimi-cpa-abc.json", Source: "file", Adopted: true, credentialIdentity: credentialIdentity{Type: "kimi", Note: enrollmentTag("kimi", "other-user")}}
+	if adoptedCredentialMatches("kimi", "kimi-cpa-abc.json", cred, wrongTag) {
+		t.Fatal("accepted adoption with conflicting identity tag")
+	}
+	valid := enrollmentCredential{Name: "kimi-cpa-abc.json", Source: "file", Adopted: true, credentialIdentity: credentialIdentity{Type: "kimi", Note: cred.Tag}}
+	if !adoptedCredentialMatches("kimi", "kimi-cpa-abc.json", cred, valid) {
+		t.Fatal("rejected valid adoption")
+	}
+}
+
+func TestLandingPageOperatorPlaceholderOnePass(t *testing.T) {
+	htmlOut := landingPage("{{PROVIDER_LINKS}}")
+	if !strings.Contains(htmlOut, `href="/codex/"`) || !strings.Contains(htmlOut, `href="/devin/"`) {
+		t.Fatal("operator name consumed {{PROVIDER_LINKS}} placeholder")
+	}
+}
+
+func TestRateLimitCapDoesNotWipeActiveBudgets(t *testing.T) {
+	a := testApp(t)
+	now := time.Now()
+	a.mu.Lock()
+	for i := 0; i < 4096; i++ {
+		a.allowRate(fmt.Sprintf("k-%d", i), now, 1, time.Minute)
+	}
+	if a.allowRate("k-0", now, 1, time.Minute) {
+		a.mu.Unlock()
+		t.Fatal("existing active key budget was wiped")
+	}
+	if a.allowRate("brand-new-key", now, 1, time.Minute) {
+		a.mu.Unlock()
+		t.Fatal("new key admitted over hard cap")
+	}
+	a.mu.Unlock()
+}
+
+func TestRestartDoesNotDeleteOtherProviderSessionOrEvictOnCleanupFailure(t *testing.T) {
+	a := testApp(t)
+	wCodex := request(a, "/codex/session", map[string]any{}, nil, a.origin)
+	cCodex := wCodex.Result().Cookies()[0]
+	// Forge a Claude cookie carrying Codex's session ID: must NOT delete Codex's session.
+	forgedClaude := &http.Cookie{Name: providers["claude"].CookieName, Value: cCodex.Value}
+	w := request(a, "/claude/restart", map[string]any{}, forgedClaude, a.origin)
+	if w.Code != 200 {
+		t.Fatalf("claude restart: %d %s", w.Code, w.Body.String())
+	}
+	if a.sessions[cCodex.Value] == nil {
+		t.Fatal("mismatched provider restart deleted codex session")
+	}
+}
+
+func TestStalePollLeaseTerminalizesOnStatusAndNotifiesWebhook(t *testing.T) {
+	a := testApp(t)
+	a.webhook = &webhook{queue: make(chan notification, 4)}
+	c, s := bootstrap(t, a)
+	a.sessions[c.Value].Status = "waiting"
+	a.sessions[c.Value].Lease = "active-lease"
+	a.sessions[c.Value].PollUntil = time.Now().Add(-time.Second)
+	a.sessions[c.Value].Until = time.Now().Add(time.Minute)
+
+	w := request(a, "/status", map[string]any{"CSRF": s.CSRF}, c, a.origin)
+	if w.Code != 200 {
+		t.Fatal(w.Body.String())
+	}
+	var got flow
+	_ = json.Unmarshal(w.Body.Bytes(), &got)
+	if got.Status != "error" || got.Lease != "" {
+		t.Fatalf("expected error on expired poll lease via /status, got %+v", got)
+	}
+	select {
+	case n := <-a.webhook.queue:
+		if n.Status != "error" {
+			t.Fatalf("unexpected webhook notification: %+v", n)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing webhook notification for expired poll lease")
 	}
 }

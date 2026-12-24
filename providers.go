@@ -210,3 +210,33 @@ func validKimiVerificationURL(raw string) bool {
 	host := strings.ToLower(u.Hostname())
 	return host == "auth.kimi.com" || host == "kimi.com" || host == "www.kimi.com"
 }
+
+func displayOriginPath(raw, fallback string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return fallback
+	}
+	if u.Path == "" || u.Path == "/" {
+		return u.Scheme + "://" + u.Host
+	}
+	return u.Scheme + "://" + u.Host + u.Path
+}
+
+func validatePublicOrigin(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.String() != raw {
+		return diagnostic("public_origin must be an exact HTTPS origin without trailing slash")
+	}
+	if strings.ToLower(u.Host) != u.Host || u.Port() == "443" {
+		return diagnostic("public_origin must be a canonical lowercase HTTPS origin without default port")
+	}
+	return nil
+}
+
+func validateCPAURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+		return diagnostic("cpa_url must be a private management origin")
+	}
+	return nil
+}

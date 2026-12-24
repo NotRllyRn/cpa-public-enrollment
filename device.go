@@ -3,13 +3,16 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -38,13 +41,36 @@ var allowedUpstreamEndpoints = map[string]string{
 }
 
 func (d *Device) request(ctx context.Context, endpoint, content string, body []byte, out any) (int, error) {
-	return d.doRequest(ctx, "POST", endpoint, content, nil, body, out)
+	status, _, err := d.doRequest(ctx, "POST", endpoint, content, nil, body, out)
+	return status, err
 }
 
-func (d *Device) doRequest(ctx context.Context, method, endpoint, content string, headers map[string]string, body []byte, out any) (int, error) {
+func parseRetryAfter(h http.Header, now time.Time) int {
+	raw := strings.TrimSpace(h.Get("Retry-After"))
+	if raw == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
+		if secs > 600 {
+			return 600
+		}
+		return secs
+	}
+	if at, err := http.ParseTime(raw); err == nil {
+		if secs := int(at.Sub(now).Seconds() + 0.999); secs > 0 {
+			if secs > 600 {
+				return 600
+			}
+			return secs
+		}
+	}
+	return 0
+}
+
+func (d *Device) doRequest(ctx context.Context, method, endpoint, content string, headers map[string]string, body []byte, out any) (int, http.Header, error) {
 	serviceName, ok := allowedUpstreamEndpoints[endpoint]
-	if !ok {
-		return 0, errDevice
+	if !ok || d == nil || d.HTTP == nil {
+		return 0, nil, errDevice
 	}
 	var reader io.Reader
 	if len(body) > 0 {
@@ -52,7 +78,7 @@ func (d *Device) doRequest(ctx context.Context, method, endpoint, content string
 	}
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, reader)
 	if err != nil {
-		return 0, errDevice
+		return 0, nil, errDevice
 	}
 	if content != "" {
 		req.Header.Set("Content-Type", content)
@@ -68,30 +94,30 @@ func (d *Device) doRequest(ctx context.Context, method, endpoint, content string
 	res, err := client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
-			return 0, diagnostic(safeReason(ctx.Err()))
+			return 0, nil, diagnostic(safeReason(ctx.Err()))
 		}
-		return 0, diagnostic(serviceName + " could not be reached")
+		return 0, nil, diagnostic(serviceName + " could not be reached")
 	}
 	defer res.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(res.Body, (1<<20)+1))
 	if err != nil {
-		return res.StatusCode, diagnostic("could not read token response")
+		return res.StatusCode, res.Header, diagnostic("could not read token response")
 	}
 	if len(raw) > 1<<20 {
-		return res.StatusCode, diagnostic("token response exceeded the size limit")
+		return res.StatusCode, res.Header, diagnostic("token response exceeded the size limit")
 	}
 	if res.StatusCode != http.StatusOK {
 		if out != nil && len(raw) > 0 {
 			_ = json.Unmarshal(raw, out)
 		}
-		return res.StatusCode, nil
+		return res.StatusCode, res.Header, nil
 	}
 	if out != nil {
 		if json.Unmarshal(raw, out) != nil {
-			return res.StatusCode, diagnostic("token service returned invalid JSON")
+			return res.StatusCode, res.Header, diagnostic("token service returned invalid JSON")
 		}
 	}
-	return res.StatusCode, nil
+	return res.StatusCode, res.Header, nil
 }
 
 type nativeToken struct {
@@ -149,6 +175,7 @@ type claudeToken struct {
 	OrganizationUUID string   `json:"organization_uuid,omitempty"`
 	OrganizationName string   `json:"organization_name,omitempty"`
 	DeviceIDs        []string `json:"claude_device_ids,omitempty"`
+	Note             string   `json:"note,omitempty"`
 	Type             string   `json:"type"`
 	Expired          string   `json:"expired"`
 }
@@ -160,6 +187,7 @@ type kimiToken struct {
 	Scope        string `json:"scope,omitempty"`
 	AccountID    string `json:"account_id,omitempty"`
 	DeviceID     string `json:"device_id,omitempty"`
+	Note         string `json:"note,omitempty"`
 	Expired      string `json:"expired,omitempty"`
 	Type         string `json:"type"`
 	Domain       string `json:"domain,omitempty"`
@@ -173,6 +201,7 @@ type devinToken struct {
 	UserName     string `json:"user_name,omitempty"`
 	UserID       string `json:"user_id,omitempty"`
 	OrgID        string `json:"org_id,omitempty"`
+	Note         string `json:"note,omitempty"`
 	BaseURL      string `json:"base_url,omitempty"`
 	AuthKind     string `json:"auth_kind"`
 }
@@ -187,6 +216,19 @@ type credentialIdentity struct {
 	UserName    string `json:"user_name"`
 	Email       string `json:"email"`
 	Label       string `json:"label"`
+	Note        string `json:"note"`
+}
+
+// enrollmentTag produces a deterministic, privacy-preserving marker stored in
+// CPA's inventory-visible "note" field so duplicate detection and adoption
+// checks remain accurate when CPA v8 omits provider-specific ID fields.
+func enrollmentTag(provider, identity string) string {
+	id := strings.ToLower(strings.TrimSpace(identity))
+	if provider == "" || id == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(provider + "\x00" + id))
+	return "cpa-enroll:v1:" + hex.EncodeToString(sum[:16])
 }
 
 // CPA v8 runtime inventory, not a token verification result.
@@ -234,26 +276,30 @@ func (c enrollmentCredential) account() string {
 	return c.Claims.Auth.Account
 }
 
-func sameCredential(provider, account, email string, c enrollmentCredential) bool {
+func sameCredential(provider, account, email, tag string, c enrollmentCredential) bool {
 	if !c.matchesProvider(provider) {
 		return false
+	}
+	if tag != "" && c.Note != "" && strings.Contains(c.Note, tag) {
+		return true
 	}
 	switch provider {
 	case "claude":
 		if account != "" && c.AccountUUID != "" {
 			return account == c.AccountUUID && (email == "" || strings.EqualFold(strings.TrimSpace(email), strings.TrimSpace(c.Email)))
 		}
-		return strings.TrimSpace(email) != "" && strings.EqualFold(strings.TrimSpace(email), strings.TrimSpace(c.Email))
+		if e := strings.TrimSpace(email); e != "" {
+			return strings.EqualFold(e, strings.TrimSpace(c.Email)) || strings.EqualFold(e, strings.TrimSpace(c.Label))
+		}
+		return false
 	case "kimi":
-		// Match provider-verified Kimi account identity (JWT sub or refresh-token digest)
-		// so changing client-generated device_id cannot bypass duplicate detection.
 		return account != "" && (account == c.Account || account == c.DeviceID)
 	case "devin":
 		if account != "" && c.UserID != "" {
 			return account == c.UserID
 		}
 		if name := strings.TrimSpace(email); name != "" {
-			if strings.EqualFold(name, strings.TrimSpace(c.UserName)) {
+			if strings.EqualFold(name, strings.TrimSpace(c.UserName)) || strings.EqualFold(name, strings.TrimSpace(c.Label)) {
 				return true
 			}
 			// CPA v8 inventory exposes Devin credentials via label ("Devin (<user>)" or "Devin (<user> - <email>)").
@@ -341,10 +387,10 @@ func (d *Device) persistJSON(name string, payload any) (result error) {
 	return nil
 }
 func (d *Device) checkPending(name, account, email string) error {
-	return d.checkPendingFor("codex", name, account, email)
+	return d.checkPendingFor("codex", name, account, email, "")
 }
 
-func (d *Device) checkPendingFor(provider, name, account, email string) error {
+func (d *Device) checkPendingFor(provider, name, account, email, tag string) error {
 	entries, err := os.ReadDir(d.Dir)
 	if os.IsNotExist(err) {
 		return nil
@@ -352,17 +398,37 @@ func (d *Device) checkPendingFor(provider, name, account, email string) error {
 	if err != nil {
 		return diagnostic("could not list pending credentials: " + safeReason(err))
 	}
+	wantPrefix := providerOrDefault(provider).FilePrefix + "-"
 	for _, entry := range entries {
-		if entry.Name() == name || strings.HasPrefix(entry.Name(), ".probe-") {
+		en := entry.Name()
+		if en == name || strings.HasPrefix(en, ".probe-") || uploadedCredentialName(en) {
 			continue
 		}
-		if entry.Type()&os.ModeSymlink != 0 {
+		if pfx, ok := pendingPrefix(en); ok {
+			if pfx != wantPrefix {
+				continue
+			}
+		} else if provider != "codex" {
+			continue
+		}
+		fullPath := filepath.Join(d.Dir, en)
+		info, err := os.Lstat(fullPath)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return diagnostic("could not inspect an existing pending credential: " + safeReason(err))
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
 			return diagnostic("pending credential is a symbolic link; duplicate checking is unsafe")
 		}
-		if entry.IsDir() {
+		if info.IsDir() {
 			return diagnostic("unexpected directory in pending credentials; duplicate checking is unsafe")
 		}
-		f, err := os.Open(filepath.Join(d.Dir, entry.Name()))
+		if !info.Mode().IsRegular() {
+			return diagnostic("unexpected non-regular file in pending credentials; duplicate checking is unsafe")
+		}
+		f, err := os.Open(fullPath)
 		if os.IsNotExist(err) {
 			continue // A successful reconciliation may remove a pending file.
 		}
@@ -386,7 +452,7 @@ func (d *Device) checkPendingFor(provider, name, account, email string) error {
 		if provider == "codex" && (cred.account() == "" || strings.TrimSpace(cred.Email) == "") {
 			return diagnostic("an existing pending credential has unreadable or incomplete member identity; duplicate checking is unsafe")
 		}
-		if sameCredential(provider, account, email, cred) {
+		if sameCredential(provider, account, email, tag, cred) {
 			return diagnostic("an earlier pending enrollment exists for this member; reset its original session or wait up to 10 minutes before retrying; local cleanup does not undo a CPA import")
 		}
 	}

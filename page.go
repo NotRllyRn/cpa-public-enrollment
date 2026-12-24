@@ -38,8 +38,10 @@ func landingPage(operatorName string) string {
 		links.WriteString(html.EscapeString(p.Summary))
 		links.WriteString(`</span></span><span class="provider-arrow" aria-hidden="true">→</span></a>`)
 	}
-	out := strings.ReplaceAll(landingTemplate, "{{OPERATOR_NAME}}", html.EscapeString(safeOperatorName(operatorName)))
-	return strings.Replace(out, "{{PROVIDER_LINKS}}", links.String(), 1)
+	return strings.NewReplacer(
+		"{{OPERATOR_NAME}}", html.EscapeString(safeOperatorName(operatorName)),
+		"{{PROVIDER_LINKS}}", links.String(),
+	).Replace(landingTemplate)
 }
 
 func providerPage(p providerSpec, operatorName string) string {

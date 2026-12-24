@@ -28,10 +28,21 @@ func pendingPrefix(name string) (string, bool) {
 
 func pendingName(name string) bool {
 	prefix, ok := pendingPrefix(name)
-	if !ok || !strings.HasSuffix(name, ".json") {
+	if !ok {
 		return false
 	}
-	parts := strings.Split(strings.TrimSuffix(strings.TrimPrefix(name, prefix), ".json"), "-")
+	rest, trimmed := strings.CutPrefix(name, prefix)
+	if !trimmed {
+		return false
+	}
+	if base, ok := strings.CutSuffix(rest, ".pending.json"); ok {
+		rest = base
+	} else if base, ok := strings.CutSuffix(rest, ".json"); ok {
+		rest = base
+	} else {
+		return false
+	}
+	parts := strings.Split(rest, "-")
 	if len(parts) != 1 && len(parts) != 2 {
 		return false
 	}
@@ -44,6 +55,22 @@ func pendingName(name string) bool {
 		}
 	}
 	return true
+}
+
+func uploadedCredentialName(name string) bool {
+	for _, id := range providerOrder {
+		rest, ok := strings.CutPrefix(name, id+"-cpa-")
+		if !ok {
+			continue
+		}
+		hexPart, ok := strings.CutSuffix(rest, ".json")
+		if ok && len(hexPart) == 64 {
+			if _, err := hex.DecodeString(hexPart); err == nil {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Caller holds adoption lock. Never follows links or touches CPA's inventory.
@@ -69,6 +96,12 @@ func (d *Device) cleanupPendingPrefix(now time.Time, owner, filePrefix string) e
 	if err != nil {
 		return err
 	}
+	var firstErr error
+	recordErr := func(e error) {
+		if firstErr == nil {
+			firstErr = e
+		}
+	}
 	for _, e := range entries {
 		prefix, ok := pendingPrefix(e.Name())
 		if !ok || !pendingName(e.Name()) {
@@ -78,20 +111,25 @@ func (d *Device) cleanupPendingPrefix(now time.Time, owner, filePrefix string) e
 			continue
 		}
 		info, err := os.Lstat(filepath.Join(d.Dir, e.Name()))
+		if os.IsNotExist(err) {
+			continue
+		}
 		if err != nil {
-			return err
+			recordErr(err)
+			continue
 		}
 		if !info.Mode().IsRegular() {
-			return diagnostic("pending credential is not a regular file")
+			recordErr(diagnostic("pending credential is not a regular file"))
+			continue
 		}
 		owned := owner != "" && strings.HasPrefix(e.Name(), prefix+owner+"-")
 		if (owner != "" && owned) || (owner == "" && !now.Before(info.ModTime().Add(pendingTTL))) {
-			if err := os.Remove(filepath.Join(d.Dir, e.Name())); err != nil {
-				return err
+			if err := os.Remove(filepath.Join(d.Dir, e.Name())); err != nil && !os.IsNotExist(err) {
+				recordErr(err)
 			}
 		}
 	}
-	return nil
+	return firstErr
 }
 func (a *app) cleanupPending(now time.Time) {
 	if !a.adopt.TryLock() {

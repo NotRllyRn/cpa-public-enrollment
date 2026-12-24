@@ -117,8 +117,12 @@ func TestNativeFailedDrainAndBindCanResume(t *testing.T) {
 	cookie, s := bootstrap(t, r.app)
 	blocked := make(chan struct{})
 	r.app.mu.Lock()
-	r.app.saveDone = blocked
+	r.app.trackWork()
 	r.app.mu.Unlock()
+	go func() {
+		<-blocked
+		r.app.finishWork()
+	}()
 	started := time.Now()
 	nativeRuntime.Lock()
 	err := r.quiesce(20 * time.Millisecond)
@@ -142,8 +146,12 @@ func TestNativeFailedDrainAndBindCanResume(t *testing.T) {
 		close(blocked)
 		t.Fatal(err)
 	}
-	// A timed-out save can still finish after rollback; the same app is retained.
+	// Exercise concurrent new work after rollback while the old tracked task finishes.
+	r.app.mu.Lock()
+	r.app.trackWork()
+	r.app.mu.Unlock()
 	close(blocked)
+	r.app.finishWork()
 	r.app.mu.Lock()
 	preserved := r.app.sessions[cookie.Value].CSRF == s.CSRF
 	r.app.mu.Unlock()

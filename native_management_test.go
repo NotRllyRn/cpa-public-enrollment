@@ -100,6 +100,11 @@ func TestActualCPAHostContract(t *testing.T) {
 	if host == "" {
 		t.Skip("set CPA_HOST_SOURCE to the CPA v8.0.63 source checkout")
 	}
+	absHost, err := filepath.Abs(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host = absHost
 	var registration, resources json.RawMessage
 	nativeResult(t, "plugin.register", `{"schema_version":10}`, &registration)
 	nativeResult(t, "management.register", `{}`, &resources)
@@ -135,9 +140,11 @@ func TestPublicEnrollmentActualContract(t *testing.T) {
 	if err := os.WriteFile(overlayFile, overlay, 0600); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("go", "test", "-overlay", overlayFile, "./internal/pluginhost", "-run", "^TestPublicEnrollmentActualContract$", "-count=1")
+	cmd := exec.Command("go", "test", "-overlay", overlayFile, "./internal/pluginhost", "-run", "^TestPublicEnrollmentActualContract$", "-count=1", "-v")
 	cmd.Dir = host
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("actual host contract: %v\n%s", err, output)
+	} else if !strings.Contains(string(output), "--- PASS: TestPublicEnrollmentActualContract") {
+		t.Fatalf("actual host contract test did not run:\n%s", output)
 	}
 }
