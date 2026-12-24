@@ -1,0 +1,44 @@
+name: Quick checks
+on:
+  push:
+    paths:
+      - '*.go'
+      - go.mod
+      - go.sum
+      - 'web/**'
+      - browser_test.mjs
+      - browser_ui_test.mjs
+      - biome.json
+      - '.github/workflows/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quick-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+      - name: Check formatting
+        run: |
+          files=$(gofmt -l .)
+          if [ -n "$files" ]; then echo "$files"; exit 1; fi
+      - run: go vet ./...
+      - run: go vet -tags native ./...
+      - run: go test ./...
+      - run: go test -tags native ./...
+      - run: node --test browser_test.mjs
+      - run: npx --yes @biomejs/biome@2.6.12 check web/app.js web/enroll.css browser_test.mjs browser_ui_test.mjs biome.json

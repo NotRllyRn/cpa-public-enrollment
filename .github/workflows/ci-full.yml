@@ -1,0 +1,45 @@
+name: Race and browser checks
+on:
+  workflow_dispatch:
+  pull_request:
+    types: [ready_for_review, opened, reopened, synchronize]
+    paths:
+      - '*.go'
+      - go.mod
+      - go.sum
+      - 'web/**'
+      - browser_test.mjs
+      - browser_ui_test.mjs
+      - biome.json
+      - '.github/workflows/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: full-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+      - run: go test -race ./...
+      - run: go test -race -tags native ./...
+      - run: CGO_ENABLED=1 go build -tags native -buildmode=c-shared -o public-enrollment.so .
+      - name: Install Playwright and headless Chromium
+        run: |
+          npm install --no-save --no-package-lock --ignore-scripts playwright@1.66.0
+          npx --no-install playwright install --with-deps --only-shell chromium
+      - run: node --test browser_ui_test.mjs
