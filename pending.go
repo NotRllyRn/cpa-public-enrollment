@@ -11,7 +11,6 @@ import (
 )
 
 const pendingTTL = 10 * time.Minute
-const stateDirMarker = ".cpa-public-enrollment-state"
 
 func pendingOwner(cookie string) string {
 	sum := sha256.Sum256([]byte(cookie))
@@ -27,6 +26,9 @@ func pendingPrefix(name string) (string, bool) {
 	return "", false
 }
 
+// pendingName matches only dedicated non-JSON .pending recovery files created
+// by this service. Legacy .json files are never automatically deleted so an
+// overlapping CPA auth directory can never lose adopted credentials.
 func pendingName(name string) bool {
 	prefix, ok := pendingPrefix(name)
 	if !ok {
@@ -36,14 +38,11 @@ func pendingName(name string) bool {
 	if !trimmed {
 		return false
 	}
-	if base, ok := strings.CutSuffix(rest, ".pending"); ok {
-		rest = base
-	} else if base, ok := strings.CutSuffix(rest, ".json"); ok {
-		rest = base
-	} else {
+	base, ok := strings.CutSuffix(rest, ".pending")
+	if !ok {
 		return false
 	}
-	parts := strings.Split(rest, "-")
+	parts := strings.Split(base, "-")
 	if len(parts) != 1 && len(parts) != 2 {
 		return false
 	}
@@ -97,22 +96,6 @@ func (d *Device) cleanupPendingPrefix(now time.Time, owner, filePrefix string) e
 	if err != nil {
 		return err
 	}
-	// Require positive directory isolation (stateDirMarker written on a clean
-	// state_dir and no uploaded CPA files present) before deleting legacy .json
-	// pending files, so pointing state_dir at a legacy CPA auth dir can never
-	// delete adopted credentials. New .pending files are always safe to clean.
-	isolatedForLegacy := false
-	if mi, err := os.Lstat(filepath.Join(d.Dir, stateDirMarker)); err == nil && mi.Mode().IsRegular() {
-		isolatedForLegacy = true
-	}
-	if isolatedForLegacy {
-		for _, e := range entries {
-			if uploadedCredentialName(e.Name()) {
-				isolatedForLegacy = false
-				break
-			}
-		}
-	}
 	var firstErr error
 	recordErr := func(e error) {
 		if firstErr == nil {
@@ -125,10 +108,6 @@ func (d *Device) cleanupPendingPrefix(now time.Time, owner, filePrefix string) e
 			continue
 		}
 		if filePrefix != "" && prefix != filePrefix+"-" {
-			continue
-		}
-		if !isolatedForLegacy && strings.HasSuffix(e.Name(), ".json") {
-			recordErr(diagnostic("state_dir is not marked as isolated from CPA's auth directory; refusing to delete legacy .json file"))
 			continue
 		}
 		info, err := os.Lstat(filepath.Join(d.Dir, e.Name()))

@@ -320,7 +320,7 @@ type flow struct {
 	ID          string    `json:"device_auth_id,omitempty"`
 	Code        string    `json:"user_code,omitempty"`
 	AuthURL     string    `json:"auth_url,omitempty"`
-	Prefilled   bool      `json:"prefilled,omitempty"`
+	Prefilled   bool      `json:"prefilled"`
 	Destination string    `json:"destination,omitempty"`
 	Lease       string    `json:"lease,omitempty"`
 	Until       time.Time `json:"until"`

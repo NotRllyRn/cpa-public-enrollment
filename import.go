@@ -105,6 +105,10 @@ func (a *app) commitCredential(ctx context.Context, s *flow, cred enrolledCreden
 			a.fail(s, "operator-review", "Verifying storage isolation failed", diagnostic("state_dir overlaps CPA's credential directory; configure a dedicated private state_dir"))
 			return
 		}
+		if !comparableInventoryIdentity(p.ID, cred.Account, cred.MatchEmail, cred.Tag, c) {
+			a.fail(s, "operator-review", "Checking CPA inventory before upload failed", diagnostic("inventory contains a "+p.Name+" credential whose identity cannot be compared safely; duplicate checking is unsafe"))
+			return
+		}
 		if sameCredential(p.ID, cred.Account, cred.MatchEmail, cred.Tag, c) || c.Name == uploadName || c.ID == uploadName {
 			a.state(s, "duplicate")
 			return

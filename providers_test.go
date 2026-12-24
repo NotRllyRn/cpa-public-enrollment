@@ -160,10 +160,8 @@ func TestClaudeEnrollmentFlow(t *testing.T) {
 		t.Fatalf("unexpected uploaded claude credential: %+v", uploaded)
 	}
 	entries, _ := os.ReadDir(a.device.Dir)
-	for _, e := range entries {
-		if e.Name() != stateDirMarker {
-			t.Fatalf("pending file not cleaned after adoption: %v", entries)
-		}
+	if len(entries) != 0 {
+		t.Fatalf("pending file not cleaned after adoption: %v", entries)
 	}
 }
 
@@ -368,8 +366,8 @@ func TestProviderSessionsAndPendingAreIsolated(t *testing.T) {
 	if cCodex.Name == cClaude.Name {
 		t.Fatal("providers shared cookie name")
 	}
-	codexFile := "codex-device-" + pendingOwner(cCodex.Value) + "-" + nonce() + ".json"
-	claudeFile := "claude-enroll-" + pendingOwner(cClaude.Value) + "-" + nonce() + ".json"
+	codexFile := "codex-device-" + pendingOwner(cCodex.Value) + "-" + nonce() + ".pending"
+	claudeFile := "claude-enroll-" + pendingOwner(cClaude.Value) + "-" + nonce() + ".pending"
 	for _, n := range []string{codexFile, claudeFile} {
 		if err := os.WriteFile(filepath.Join(a.device.Dir, n), []byte(`{"type":"claude","email":"a@b.c"}`), 0600); err != nil {
 			t.Fatal(err)
@@ -501,41 +499,36 @@ func TestPendingAndUploadFilenamesAreIsolated(t *testing.T) {
 	if err := a.device.checkPendingFor("kimi", "", "kimi-sub-1", "", enrollmentTag("kimi", "kimi-sub-1")); err != nil {
 		t.Fatalf("corrupt claude pending file blocked kimi: %v", err)
 	}
-	// Shared directory guard: unmarked legacy directory with existing .json files
-	// must NOT get stateDirMarker on prepare() and must refuse legacy .json cleanup.
-	unmarkedDir := filepath.Join(t.TempDir(), "legacy-cpa-auth")
-	if err := os.MkdirAll(unmarkedDir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	legacyInCPA := "codex-device-" + nonce() + ".json"
-	if err := os.WriteFile(filepath.Join(unmarkedDir, legacyInCPA), []byte(`{"type":"codex"}`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	_ = os.Chtimes(filepath.Join(unmarkedDir, legacyInCPA), old, old)
-	dLegacy := newDevice(unmarkedDir)
-	if err := dLegacy.prepare(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(unmarkedDir, stateDirMarker)); !os.IsNotExist(err) {
-		t.Fatal("prepare() wrote isolation marker into pre-populated legacy .json directory")
-	}
-	if err := dLegacy.cleanupPending(time.Now(), ""); err == nil {
-		t.Fatal("expected unmarked directory guard error for legacy .json file")
-	}
-	if _, err := os.Stat(filepath.Join(unmarkedDir, legacyInCPA)); err != nil {
-		t.Fatalf("unmarked legacy directory deleted .json file: %v", err)
-	}
-	// Shared directory guard: even a marked dir refuses legacy .json cleanup if uploaded CPA files appear.
+	// Legacy .json files (whether from v0.2 or an overlapping CPA auth directory)
+	// are NEVER auto-deleted and do NOT globally fail cleanup for unrelated providers.
 	legacyCodex := "codex-device-" + nonce() + ".json"
 	if err := os.WriteFile(filepath.Join(a.device.Dir, legacyCodex), []byte(`{"type":"codex"}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	_ = os.Chtimes(filepath.Join(a.device.Dir, legacyCodex), old, old)
-	if err := a.device.cleanupPending(time.Now(), ""); err == nil {
-		t.Fatal("expected shared-directory guard error for legacy .json file")
+	if err := a.device.cleanupPending(time.Now(), ""); err != nil {
+		t.Fatalf("legacy .json file should be preserved without failing cleanup: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(a.device.Dir, legacyCodex)); err != nil {
-		t.Fatalf("shared-directory guard deleted legacy .json file: %v", err)
+		t.Fatalf("cleanup deleted legacy .json file: %v", err)
+	}
+}
+
+func TestIncomparableLegacyInventoryFailsClosedAndUUIDMatchesClaude(t *testing.T) {
+	// Legacy email-only Claude record is incomparable when incoming Claude lacks email.
+	legacyClaude := enrollmentCredential{credentialIdentity: credentialIdentity{Type: "claude", Provider: "claude", Email: "old@example.com"}}
+	if comparableInventoryIdentity("claude", "uuid-1", "", enrollmentTag("claude", "uuid-1"), legacyClaude) {
+		t.Fatal("treated email-only legacy Claude inventory as comparable without incoming email")
+	}
+	// Matching Claude UUID suffices independently of email.
+	uuidClaude := enrollmentCredential{credentialIdentity: credentialIdentity{Type: "claude", Provider: "claude", AccountUUID: "uuid-1", Email: "old@example.com"}}
+	if !sameCredential("claude", "uuid-1", "", enrollmentTag("claude", "uuid-1"), uuidClaude) {
+		t.Fatal("same Claude AccountUUID failed to match without email")
+	}
+	// Legacy label-only Devin record is incomparable when incoming Devin lacks username.
+	legacyDevin := enrollmentCredential{credentialIdentity: credentialIdentity{Type: "devin", Provider: "devin", Label: "Devin (alice)"}}
+	if comparableInventoryIdentity("devin", "usr-1", "", enrollmentTag("devin", "usr-1"), legacyDevin) {
+		t.Fatal("treated label-only legacy Devin inventory as comparable without incoming username")
 	}
 }
 

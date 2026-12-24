@@ -334,6 +334,33 @@ func hasInventoryIdentity(provider string, c enrollmentCredential) bool {
 	}
 }
 
+func comparableInventoryIdentity(provider, account, email, tag string, c enrollmentCredential) bool {
+	if !c.matchesProvider(provider) {
+		return true
+	}
+	if tag != "" && extractEnrollmentTag(c.Note) != "" {
+		return true
+	}
+	switch provider {
+	case "codex":
+		return c.account() != "" && strings.TrimSpace(c.Email) != ""
+	case "claude":
+		if account != "" && c.AccountUUID != "" {
+			return true
+		}
+		return strings.TrimSpace(email) != "" && (strings.TrimSpace(c.Email) != "" || nonGenericLabel("claude", c.Label) != "")
+	case "kimi":
+		return strings.HasPrefix(account, "kimi-sub-") && strings.HasPrefix(c.Account, "kimi-sub-")
+	case "devin":
+		if account != "" && c.UserID != "" {
+			return true
+		}
+		return strings.TrimSpace(email) != "" && (strings.TrimSpace(c.UserName) != "" || nonGenericLabel("devin", c.Label) != "")
+	default:
+		return true
+	}
+}
+
 func sameCredential(provider, account, email, tag string, c enrollmentCredential) bool {
 	if !c.matchesProvider(provider) {
 		return false
@@ -345,7 +372,7 @@ func sameCredential(provider, account, email, tag string, c enrollmentCredential
 	switch provider {
 	case "claude":
 		if account != "" && c.AccountUUID != "" {
-			return account == c.AccountUUID && (email == "" || strings.EqualFold(strings.TrimSpace(email), strings.TrimSpace(c.Email)))
+			return account == c.AccountUUID
 		}
 		if e := strings.TrimSpace(email); e != "" {
 			if strings.EqualFold(e, strings.TrimSpace(c.Email)) {
@@ -398,28 +425,6 @@ func (d *Device) prepare() error {
 	removeErr := os.Remove(name)
 	if err != nil || closeErr != nil || removeErr != nil {
 		return errDevice
-	}
-	// Mark an empty (or already-owned) directory as dedicated enrollment state so
-	// legacy .json pending cleanup never deletes credentials from an overlapping
-	// CPA auth directory.
-	marker := filepath.Join(d.Dir, stateDirMarker)
-	if _, err := os.Lstat(marker); os.IsNotExist(err) {
-		entries, err := os.ReadDir(d.Dir)
-		if err != nil {
-			return errDevice
-		}
-		hasForeignJSON := false
-		for _, e := range entries {
-			if strings.HasSuffix(strings.ToLower(e.Name()), ".json") {
-				hasForeignJSON = true
-				break
-			}
-		}
-		if !hasForeignJSON {
-			if err := os.WriteFile(marker, []byte("cpa-public-enrollment\n"), 0600); err != nil {
-				return errDevice
-			}
-		}
 	}
 	return nil
 }
@@ -488,7 +493,7 @@ func (d *Device) checkPendingFor(provider, name, account, email, tag string) err
 	wantPrefix := providerOrDefault(provider).FilePrefix + "-"
 	for _, entry := range entries {
 		en := entry.Name()
-		if en == name || en == stateDirMarker || strings.HasPrefix(en, ".probe-") || uploadedCredentialName(en) {
+		if en == name || strings.HasPrefix(en, ".probe-") || uploadedCredentialName(en) {
 			continue
 		}
 		if pfx, ok := pendingPrefix(en); ok {
