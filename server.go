@@ -430,15 +430,16 @@ func (a *app) launchExchange(s *flow, releaseSlot func(), fn func(context.Contex
 // tracked work so unapproved polls never block saves and quiesce drains cleanly.
 // Caller holds a.mu; this function always releases a.mu before returning.
 func (a *app) handleKimiPoll(w http.ResponseWriter, _ *http.Request, s *flow, now time.Time) {
-	if !a.allowRate("poll:"+s.Owner, now, 15, time.Minute) {
-		a.mu.Unlock()
-		sessionError(w, 429, "rate_limited", "Too many sign-in checks. Wait a moment and try again.")
-		return
-	}
 	releaseSlot, ok := acquireSlot(&a.pollSlots, 4)
 	if !ok {
 		a.mu.Unlock()
 		sessionError(w, 503, "save_busy", "Another sign-in check is in progress. Retrying shortly.")
+		return
+	}
+	if !a.allowRate("poll:"+s.Owner, now, 15, time.Minute) {
+		releaseSlot()
+		a.mu.Unlock()
+		sessionError(w, 429, "rate_limited", "Too many sign-in checks. Wait a moment and try again.")
 		return
 	}
 	lease := nonce()
