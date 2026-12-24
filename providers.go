@@ -272,9 +272,6 @@ func isNumericLabel(s string) bool {
 		return false
 	}
 	if strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X") {
-		if len(s) == 2 {
-			return false
-		}
 		for i := 2; i < len(s); i++ {
 			c := s[i]
 			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {

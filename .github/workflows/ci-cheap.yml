@@ -1,11 +1,14 @@
 name: Quick checks
 on:
   push:
+    branches:
+      - '**'
     paths:
       - '*.go'
       - go.mod
       - go.sum
       - 'web/**'
+      - 'testdata/**'
       - browser_test.mjs
       - browser_ui_test.mjs
       - biome.json

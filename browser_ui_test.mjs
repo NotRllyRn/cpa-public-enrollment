@@ -94,7 +94,7 @@ async function provider(req, res) {
       assert.fail(`Unexpected provider request ${endpoint}`);
   }
 }
-const pendingFiles = () => readdirSync(join(root, 'state')).filter((name) => name.endsWith('.pending.json'));
+const pendingFiles = () => readdirSync(join(root, 'state')).filter((name) => name.endsWith('.pending'));
 async function management(req, res) {
   const url = new URL(req.url, 'http://localhost');
   assert.equal(req.headers.authorization, 'Bearer mock-management-key');
@@ -704,57 +704,65 @@ for (const kimi of ['manual', 'prefilled'])
     }
   });
 for (const id of ['claude', 'devin'])
-  test(`HTTPS ${id} hosted authorization, code submission and CPA adoption`, { timeout: 25000 }, async (t) => {
+  test(`HTTPS ${id} hosted authorization, code submission, adoption and duplicate detection`, {
+    timeout: 30000,
+  }, async (t) => {
     const before = uploads.length;
-    const { page, calls } = await session(t);
-    const hold = holdResponse(t, id);
-    await visit(page, id);
-    await start(page);
-    const url = await openLink(page, '#open-auth');
     const claude = id === 'claude';
-    assert.equal(
-      url.origin + url.pathname,
-      claude ? 'https://claude.ai/oauth/authorize' : 'https://app.devin.ai/auth/cli/continue',
-    );
-    assert.equal(url.searchParams.get('code_challenge_method'), 'S256');
-    const nonce = url.searchParams.get('state');
-    assert.ok(nonce);
-    const code = `${id}-approval`;
-    hosted.set(code, url.searchParams);
-    const submit = async (value) => {
-      await page.locator('#auth-code').fill(value);
-      await page.locator('#submit-code').click();
-    };
-    if (claude) {
-      t.after(() => {
-        for (const file of uploads) if (file.type === 'claude') file.adopted = true;
-      });
-      await submit(url.href);
-      await page
-        .locator('#paste-feedback')
-        .getByText(/not the webpage URL/)
-        .waitFor();
-      assert.equal(calls.filter((c) => c.path === '/claude/approved').length, 0);
-      await submit(`${code}#wrong`);
-      await page.getByText(/does not match this sign-in/).waitFor();
-      assert.equal(await page.locator('#auth-code').getAttribute('aria-invalid'), 'true');
+    for (const duplicate of [false, true]) {
+      const { page, calls } = await session(t);
+      const hold = duplicate ? null : holdResponse(t, id);
+      await visit(page, id);
+      await start(page);
+      const url = await openLink(page, '#open-auth');
+      assert.equal(
+        url.origin + url.pathname,
+        claude ? 'https://claude.ai/oauth/authorize' : 'https://app.devin.ai/auth/cli/continue',
+      );
+      assert.equal(url.searchParams.get('code_challenge_method'), 'S256');
+      const nonce = url.searchParams.get('state');
+      assert.ok(nonce);
+      const code = `${id}-approval-${duplicate ? 'dup' : 'first'}`;
+      hosted.set(code, url.searchParams);
+      const submit = async (value) => {
+        await page.locator('#auth-code').fill(value);
+        await page.locator('#submit-code').click();
+      };
+      if (claude && !duplicate) {
+        t.after(() => {
+          for (const file of uploads) if (file.type === 'claude') file.adopted = true;
+        });
+        await submit(url.href);
+        await page
+          .locator('#paste-feedback')
+          .getByText(/not the webpage URL/)
+          .waitFor();
+        assert.equal(calls.filter((c) => c.path === '/claude/approved').length, 0);
+        await submit(`${code}#wrong`);
+        await page.getByText(/does not match this sign-in/).waitFor();
+        assert.equal(await page.locator('#auth-code').getAttribute('aria-invalid'), 'true');
+      }
+      if (hold) {
+        await hold.received.promise;
+        await submit(claude ? `${code}#${nonce}` : code);
+        await state(page, 'saving', 4000);
+        const delivered = page.waitForResponse(`${origin}/${id}/status`);
+        hold.release.resolve();
+        await (await delivered).finished();
+      } else {
+        await submit(claude ? `${code}#${nonce}` : code);
+      }
+      if (claude && !duplicate) {
+        await state(page, 'verifying');
+        uploads.at(-1).adopted = true;
+      }
+      await finish(page, duplicate);
+      assert.equal(await page.locator('#open-auth').getAttribute('href'), null);
+      assert.equal(await page.locator('#auth-code').inputValue(), '');
+      assert.equal(uploads.length, before + 1);
+      assert.equal(uploads.at(-1).type, id);
+      assert.equal(calls.filter((c) => c.path === `/${id}/approved`).length, claude && !duplicate ? 2 : 1);
     }
-    await hold.received.promise;
-    await submit(claude ? `${code}#${nonce}` : code);
-    await state(page, 'saving', 4000);
-    const delivered = page.waitForResponse(`${origin}/${id}/status`);
-    hold.release.resolve();
-    await (await delivered).finished();
-    assert.equal(await page.locator('#open-auth').getAttribute('href'), null);
-    assert.equal(await page.locator('#auth-code').inputValue(), '');
-    if (claude) {
-      await state(page, 'verifying');
-      uploads.at(-1).adopted = true;
-    }
-    await finish(page, false);
-    assert.equal(uploads.length, before + 1);
-    assert.equal(uploads.at(-1).type, id);
-    assert.equal(calls.filter((c) => c.path === `/${id}/approved`).length, claude ? 2 : 1);
   });
 
 test('HTTPS reload during creation waits for the 45s lease and requires another Start', {

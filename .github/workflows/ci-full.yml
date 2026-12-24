@@ -8,6 +8,7 @@ on:
       - go.mod
       - go.sum
       - 'web/**'
+      - 'testdata/**'
       - browser_test.mjs
       - browser_ui_test.mjs
       - biome.json
@@ -29,17 +30,36 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Skip synchronize runs with docs-only changes
+        id: gate
+        run: |
+          if [ "${{ github.event.action }}" = "synchronize" ] && [ -n "${{ github.event.before }}" ] && git cat-file -e "${{ github.event.before }}^{commit}" 2>/dev/null; then
+            changed=$(git diff --name-only "${{ github.event.before }}" "${{ github.event.after }}" -- '*.go' go.mod go.sum web testdata browser_test.mjs browser_ui_test.mjs biome.json .github/workflows)
+            if [ -z "$changed" ]; then
+              echo "run=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "run=true" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        if: steps.gate.outputs.run == 'true'
         with:
           go-version-file: go.mod
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        if: steps.gate.outputs.run == 'true'
         with:
           node-version: 24
-      - run: go test -race ./...
-      - run: go test -race -tags native ./...
-      - run: CGO_ENABLED=1 go build -tags native -buildmode=c-shared -o public-enrollment.so .
+      - if: steps.gate.outputs.run == 'true'
+        run: go test -race ./...
+      - if: steps.gate.outputs.run == 'true'
+        run: go test -race -tags native ./...
+      - if: steps.gate.outputs.run == 'true'
+        run: CGO_ENABLED=1 go build -tags native -buildmode=c-shared -o public-enrollment.so .
       - name: Install Playwright and headless Chromium
+        if: steps.gate.outputs.run == 'true'
         run: |
           npm install --no-save --no-package-lock --ignore-scripts playwright@1.66.0
           npx --no-install playwright install --with-deps --only-shell chromium
-      - run: node --test browser_ui_test.mjs
+      - if: steps.gate.outputs.run == 'true'
+        run: node --test browser_ui_test.mjs
