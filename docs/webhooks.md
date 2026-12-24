@@ -1,36 +1,38 @@
 # Enrollment notifications
 
-Optional admin-only native setting: `webhook_url: https://hooks.example.com/enrollment`.
-Standalone equivalent: `ENROLL_WEBHOOK_URL`. Empty disables delivery. Restart to change.
-The URL stays server-side. HTTPS is required; credentials and fragments are rejected.
-Private/internal destinations are intentionally allowed: only trusted administrators should set this URL.
+Set `webhook_url: "https://hooks.example.com/enrollment"` in the [native plugin](native.md) or `ENROLL_WEBHOOK_URL` in the [standalone CLI](architecture.md#standalone-cli). Leave it empty to disable notifications. Restart to apply changes.
 
-Discord webhook URLs (`discord.com/api/webhooks/…` and `discordapp.com/api/webhooks/…`) receive a readable message with mentions disabled. Other destinations receive generic JSON:
+Only trusted administrators should set the URL. It stays server-side and can target internal destinations. HTTPS is required. URLs with embedded credentials or fragments are rejected.
+
+## Payload
+
+Discord endpoints at `discord.com/api/webhooks/…` and `discordapp.com/api/webhooks/…` receive a readable message with mentions disabled. Other destinations receive a JSON POST like this one.
 
 ```json
-{"event":"enrollment","status":"complete","timestamp":"2026-01-01T00:00:00Z","email":"person@example.com"}
+{
+  "event": "enrollment",
+  "provider": "codex",
+  "status": "complete",
+  "timestamp": "2026-01-01T00:00:00Z",
+  "email": "person@example.com"
+}
 ```
 
-`event` is `enrollment` for server outcomes or `client_failure` for browser-reported failures.
-`status` is `complete`, `duplicate`, `error`, `operator-review`, or `expired`.
-Duplicate means an existing matching CPA credential was found; no new upload was made.
-It is not a new successful enrollment; local recovery evidence is retained for explicit reset.
-`error` includes the failed operation and sanitized reason for server failures, or a fixed summary for expiry/browser reports. Raw upstream responses and credential secrets are never included.
-`email` is omitted until known from the server token exchange. It is personal data:
-configure a trusted destination and suitable access/retention controls. Token claims are decoded,
-not cryptographically verified (see prototype limitations).
+| Field | Meaning |
+| --- | --- |
+| `event` | `enrollment` for server outcomes or `client_failure` for unverified browser reports |
+| `provider` | `codex`, `claude`, `kimi` or `devin` |
+| `status` | `complete`, `duplicate`, `error`, `operator-review` or `expired` |
+| `timestamp` | UTC time of the event |
+| `email` | Included only when known. Kimi and Devin omit it. A Devin username is never sent as an email. |
+| `error` | Sanitized operation and reason for server failures, or a fixed summary for expiry and browser reports |
 
-Browser failures are explicitly unverified client reports, never proof of a provider failure.
-Only creation/poll stage codes are accepted with exact Origin, JSON, session cookie, CSRF,
-and a live matching lease in the corresponding state. Reports cannot supply email, success,
-or arbitrary error text. A report ends that attempt and is accepted at most once. Client notifications also have a
-process-wide limit of one per second (excess events are dropped), bounding reset abuse. Browser
-transport failures delivering approvals are not reported as enrollment failures: saving may
-already be underway. A lost connection to this service cannot reliably report itself.
+A `duplicate` means CPA already had a matching credential. No new upload occurred. Local evidence remains until reset or expiry. Notifications never include raw upstream responses or credential secrets. Treat email as personal data and restrict access and retention. See [token verification limits](prototype.md#what-the-browser-handles).
 
-Terminal outcomes are queued at most once per in-memory attempt. The single worker has a
-32-event queue and a 3-second request timeout, no redirects and no retries. Full queues drop
-events; shutdown cancels delivery and discards pending events. Delivery is best effort,
-not durable or guaranteed. Webhook errors do not block authentication, saving, or cleanup.
-Delivery failures log only HTTP status or a generic network failure. Response bodies and destination URLs are never logged. Existing reset/retention
-rules still apply; notifications do not delete recovery evidence or revoke access.
+## Delivery limits
+
+Browser reports describe device creation or polling failures. The server checks Origin, JSON, the session cookie, CSRF and a live matching lease. A report ends the attempt. Clients cannot supply an email, a success status or arbitrary error text. The service queues at most one client notification per second across attempts. A failed approval delivery can leave saving in progress, so it does not trigger a failure report.
+
+The service queues at most one notification per in-memory attempt. One worker handles up to 32 queued events with a three-second request timeout, no redirects and no retries. Full queues drop events. Shutdown cancels delivery and discards pending events.
+
+Webhook failures never block authentication, saves or cleanup. Logs contain only the HTTP status or a generic network error. Destination URLs and response bodies stay out of logs. Notifications do not delete recovery evidence or revoke access.

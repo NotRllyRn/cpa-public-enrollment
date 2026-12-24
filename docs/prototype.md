@@ -1,9 +1,48 @@
-# Prototype boundaries
+# Prototype limits and recovery
 
-- **Browser → OpenAI:** device-code creation and polling only, via `browserAuth` in `page.go`. **Go → OpenAI:** exchange the approved authorization code + verifier using the fixed device callback. Access/refresh tokens never enter JavaScript. No token-upload endpoint, server polling adapter, refresh worker, scheduler or proxy rotation.
-- Authorization expires 15 minutes after session creation: no creation, polling or approval is accepted after that fixed deadline. Unfinished `idle`/`creating`/`waiting` flows become explicit `expired` state, clear their device details, and stop browser polling. **Reset session to review access** clears that session's local pending files and rotates cookie and CSRF for expired, missing, error, operator-review, or duplicate sessions; it does not create a provider code. Saving/verifying and successful complete sessions cannot be reset. In-flight saves are never pruned; terminal results remain for 5 minutes after completion. Expired unfinished sessions are retained for 5 minutes after their deadline. Activity extends neither window. The secure browser-session cookie can outlive server state: missing sessions return structured `session_lost` and warn about service updates/possible saves, never silently restart. Reset does not undo a CPA import or revoke access. Losing the cookie itself cannot be distinguished from a new visitor and cannot recover ownership of local pending files.
-- Secure/HttpOnly/SameSite cookies, exact HTTPS Origin, JSON and CSRF checks protect mutations. Explicit recovery of missing server state cannot validate its old CSRF and relies on exact Origin + JSON; it rotates both cookie and CSRF and never imports credentials. Web Locks serializes bootstrap/recovery; stale cross-tab CSRF triggers session synchronization, not a retried mutation. Server reservations and poll leases coordinate tabs. No localStorage. Creation reservations expire after 45 seconds. A lost response may already have created a provider code: this is **not exactly-once** creation. **Check sign-in status** resumes polling after connection errors without creating another code. Process restart or successful native replacement may lose sessions. In-memory device details expire, never go into URLs or logs.
-- Automatic sign-in checks run only while the tab is visible, targeting a 3-second interval (also the default/minimum). Longer provider intervals, rate limits, `slow_down`, and numeric/date `Retry-After` delays take precedence. The waiting badge uses the server's next-check deadline, not a fixed 3-second display, and shows “Checking your sign-in” during a check. Returning to a visible tab synchronizes current state without a catch-up burst. There are no new automatic status or OpenAI requests while hidden; an already-started request and delivery of its approval/pending result may finish safely. A pending result releases its exact server lease and sets the next deadline; the separate 20-second in-flight safety deadline is not a normal cooldown. Tabs cannot share or replace a live lease. An unconfirmed expired check requires recovery, never automatic replay of a possibly consumed approval. Transient delivery retries may continue in the background, but periodic status checks do not.
-- Only one save is admitted at a time; overlapping approvals get a busy response. The browser retries transient delivery failures briefly, then pauses; structured session conflicts are not retried. Busy/expired proofs may need a fresh flow only after confirming no save began. Saves are serialized. Go checks pending account ID plus normalized email before durably writing another pending credential, checks managed inventory before one CPA upload, then checks runtime identity + `source=file` + `adopted=true`. CPA is the sole refresh owner. Ambiguous writes are **never reuploaded**, including after restart. Pending secrets, including uncertain uploads and legacy unowned records, expire after 10 minutes at startup, in the periodic loop, and before save checks; active saves hold the adoption lock and cannot be cleaned. Reset deletes only filenames owned by the hash of the current high-entropy cookie, even after restart; legacy files expire by age only. Neither cleanup nor reset deletes CPA-adopted credentials or rolls back imports. There is no automatic recovery/replay UI. Other CPA writers are not transactionally coordinated.
-- Identity fields are decoded from the ID JWT returned directly by the fixed TLS token endpoint and required fields are checked. This is **not cryptographic JWT signature/issuer/audience verification**. This prototype relies on that trusted token response.
-- Real browser login, actual POST CORS behavior, and deployed CPA import are untested. OPTIONS allowing `*` does not prove a working login. Test these manually on an authorized test account behind HTTPS, including two tabs, reload, CORS/network failure and ambiguous import. Modern Web Locks / fetch timeout support is required. Add reverse-proxy abuse/rate limits before public use; local session count is capped at 2048, not a complete abuse defense. Pending cleanup failures need operator storage repair; see [retention and reset](native.md#replacement-and-recovery).
+**Before public use**, test each provider with an authorized account behind HTTPS. The automated browser suite simulates external services. Live sign-in, browser POST requests across origins (CORS) and adoption by a deployed CPA still need validation. A successful OPTIONS request alone cannot establish that login works. Test two tabs, reloads, network failures and lost upload responses.
+
+## What the browser handles
+
+A new sign-in requires an explicit **Start**. The browser needs JavaScript, Web Locks and `AbortSignal.timeout`. Clipboard permission is optional.
+
+- **Codex** requests and polls OpenAI device codes in the browser. Go exchanges the approved authorization code and verifier.
+- **Kimi Code** requests a device code in the browser. Go checks the token endpoint on each browser-initiated poll. The `verification_uri_complete` link prefills the code. A plain `verification_uri` requires manual entry.
+- **Claude Code and Devin** open provider-hosted sign-in pages. Visitors return and paste the confirmation code. Go holds the PKCE verifier and exchanges the code.
+
+For Codex and manual Kimi sign-in, select **Copy code** to unlock the link. If automatic copying fails, copy the code by hand and select **I copied it manually**. Keep the enrollment tab open until CPA confirms the connection.
+
+Long-lived tokens stay server-side. Go uses fixed provider endpoints and refuses redirects. It decodes Codex and Kimi JWT claims from HTTPS token responses without checking signatures, issuer or audience. CPA owns refresh. The service has no token-upload API, background polling scheduler or proxy rotation.
+
+## Sessions and tabs
+
+| Window | Behavior |
+| --- | --- |
+| 15 minutes from session creation | Fixed authorization window. Activity never extends it. After expiry the service rejects new starts, code creation results, polls and approvals. Admitted work can finish. |
+| 45 seconds | A device-code creation reservation keeps other tabs from starting the same request. A lost response may leave a provider code active. Creation is never retried automatically. |
+| 5 minutes | Terminal results stay available after completion. Expired unfinished sessions remain for five minutes after the authorization deadline. Active saves survive pruning. |
+
+Each provider uses a [separate secure session cookie](architecture.md#links-and-sign-in). POST requests require the exact HTTPS Origin and JSON. Session mutations also check CSRF. When server state is missing, an explicit reset relies on Origin and JSON because the old CSRF token is unavailable. Reset rotates both cookie and CSRF and creates no provider code.
+
+Web Locks coordinate session creation and reset across tabs. A stale CSRF token triggers a fresh session read. The browser never replays the old approval into the changed session or stores it in localStorage.
+
+The server caps sessions at 2,048 and can evict the oldest idle session to admit another. Some rate limits use the immediate peer address, which can be the reverse proxy. Add abuse protection and per-client limits at the proxy.
+
+## Polling and connection loss
+
+Visible tabs normally check status every three seconds. The minimum device poll interval is three seconds for Codex and five for Kimi. Longer provider intervals, rate limits, `slow_down` and `Retry-After` delays take precedence. The countdown uses the server deadline and switches to “Checking your sign-in” while a check runs.
+
+Only one tab can hold a Codex poll lease. A pending result releases it and sets the next deadline. If a check goes unconfirmed for 20 seconds, the session requires recovery because the provider may have consumed the approval. Kimi polls run on the server with a seven-second upstream timeout.
+
+Hidden tabs stop automatic status checks and polling. An in-flight request or result delivery can finish. Returning to the tab synchronizes once. After a connection loss, use **Check sign-in status** before trying anything else. The browser briefly retries transient delivery failures and busy responses, then pauses. Session conflicts require synchronization.
+
+## Saving and recovery
+
+- **Concurrency.** Four slots cover Codex, Claude Code and Devin exchanges together. Four separate slots cover Kimi polls. Approved work holds its slot through CPA adoption. One 90-second deadline covers the exchange or poll, waiting for the adoption lock, saving, uploading and verification.
+- **Storage.** Only the adoption stage runs one at a time. Go checks local records, syncs a private `.pending` recovery file and checks CPA inventory before a single upload named `<provider>-cpa-<nonce>.json`. Other CPA writers are outside the lock.
+- **Identity.** Codex uses account ID and normalized email. Claude Code, Kimi Code and Devin include a `cpa-enroll:v1:<hash>` tag in `note` based on a stable provider ID. An incomparable legacy record blocks the upload. CPA must report the matching file and identity with `source=file` and `adopted=true`. See [identity matching](architecture.md#how-identities-match).
+- **Uncertain result.** Ask the operator to check CPA inventory before retrying. The service never reuploads an ambiguous write, including after restart. A matching existing CPA credential returns `duplicate` without a new upload.
+
+A restart or successful plugin replacement can lose in-memory sessions. A surviving cookie then produces `session_lost`. **Reset session to review access** works for missing, expired, failed, duplicate or operator-review sessions. Saving, verifying and completed sessions cannot be reset.
+
+Reset clears only the current provider’s `.pending` files owned by that cookie. Losing the cookie loses that ability. Recognized recovery files expire after 10 minutes, even for uncertain uploads. Legacy `.json` files are preserved for [manual operator cleanup](native.md#local-recovery-files). Storage failures require operator attention. Local cleanup and reset never revoke provider access or undo a CPA import.
