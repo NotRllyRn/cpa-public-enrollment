@@ -2,9 +2,7 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"log"
 	"net/url"
@@ -28,11 +26,9 @@ func (a *app) inventoryFor(ctx context.Context, provider string) ([]enrollmentCr
 	if v.Files == nil {
 		return nil, diagnostic("inventory response is missing the files list")
 	}
-	if provider == "codex" {
-		for _, c := range *v.Files {
-			if (c.Type == "codex" || c.Provider == "codex") && (c.account() == "" || strings.TrimSpace(c.Email) == "") {
-				return nil, diagnostic("inventory contains a Codex credential without a member identity; duplicate checking is unsafe")
-			}
+	for _, c := range *v.Files {
+		if c.matchesProvider(provider) && !hasInventoryIdentity(provider, c) {
+			return nil, diagnostic("inventory contains a " + providerOrDefault(provider).Name + " credential without a member identity; duplicate checking is unsafe")
 		}
 	}
 	return *v.Files, nil
@@ -59,27 +55,37 @@ func (a *app) fail(s *flow, status, operation string, err error) {
 	a.notify(s, "enrollment")
 }
 
+type enrolledCredential struct {
+	Provider    string
+	Account     string
+	MatchEmail  string
+	NotifyEmail string
+	Tag         string
+	Payload     any
+}
+
 // commitCredential persists a recovery file, checks duplicates, uploads once to CPA,
 // and waits for CPA adoption. Caller must hold a.adopt.
-func (a *app) commitCredential(ctx context.Context, s *flow, provider, account, email string, payload any) {
-	p := providerOrDefault(provider)
+func (a *app) commitCredential(ctx context.Context, s *flow, cred enrolledCredential) {
+	p := providerOrDefault(cred.Provider)
 	a.mu.Lock()
-	s.Email = email
+	s.Email = cred.NotifyEmail
 	a.mu.Unlock()
 	if err := a.device.cleanupPending(time.Now(), ""); err != nil {
 		a.fail(s, "operator-review", "Cleaning expired pending credentials failed", err)
 		return
 	}
 	// Check before persisting: a blocked retry must not leave another token.
-	if err := a.device.checkPendingFor(p.ID, "", account, email); err != nil {
+	if err := a.device.checkPendingFor(p.ID, "", cred.Account, cred.MatchEmail, cred.Tag); err != nil {
 		a.fail(s, "operator-review", "Checking pending enrollments failed", err)
 		return
 	}
-	name := p.FilePrefix + "-" + nonce() + ".json"
+	pendingFile := p.FilePrefix + "-" + nonce() + ".pending"
 	if s.Owner != "" {
-		name = p.FilePrefix + "-" + s.Owner + "-" + nonce() + ".json"
+		pendingFile = p.FilePrefix + "-" + s.Owner + "-" + nonce() + ".pending"
 	}
-	if err := a.device.persistJSON(name, payload); err != nil {
+	uploadName := p.ID + "-cpa-" + nonce() + ".json"
+	if err := a.device.persistJSON(pendingFile, cred.Payload); err != nil {
 		// Preserve evidence: the code was consumed, and a partial secret file may exist.
 		a.fail(s, "operator-review", "Saving local recovery credentials failed", err)
 		return
@@ -90,17 +96,25 @@ func (a *app) commitCredential(ctx context.Context, s *flow, provider, account, 
 		a.fail(s, "operator-review", "Checking CPA inventory before upload failed", err)
 		return
 	}
-	if err := a.device.checkPendingFor(p.ID, name, account, email); err != nil {
+	if err := a.device.checkPendingFor(p.ID, pendingFile, cred.Account, cred.MatchEmail, cred.Tag); err != nil {
 		a.fail(s, "operator-review", "Checking pending enrollments failed", err)
 		return
 	}
 	for _, c := range files {
-		if sameCredential(p.ID, account, email, c) || c.Name == name || c.ID == name {
+		if c.Path != "" && sameDirectory(filepath.Dir(c.Path), a.device.Dir) {
+			a.fail(s, "operator-review", "Verifying storage isolation failed", diagnostic("state_dir overlaps CPA's credential directory; configure a dedicated private state_dir"))
+			return
+		}
+		if !comparableInventoryIdentity(p.ID, cred.Account, cred.MatchEmail, cred.Tag, c) {
+			a.fail(s, "operator-review", "Checking CPA inventory before upload failed", diagnostic("inventory contains a "+p.Name+" credential whose identity cannot be compared safely; duplicate checking is unsafe"))
+			return
+		}
+		if sameCredential(p.ID, cred.Account, cred.MatchEmail, cred.Tag, c) || c.Name == uploadName || c.ID == uploadName {
 			a.state(s, "duplicate")
 			return
 		}
 	}
-	uploadErr := a.management.Call(ctx, "POST", "/credentials?name="+url.QueryEscape(name), payload, nil)
+	uploadErr := a.management.Call(ctx, "POST", "/credentials?name="+url.QueryEscape(uploadName), cred.Payload, nil)
 	a.state(s, "verifying")
 	var inventoryErr error
 	for ctx.Err() == nil {
@@ -108,9 +122,8 @@ func (a *app) commitCredential(ctx context.Context, s *flow, provider, account, 
 		inventoryErr = err
 		if err == nil {
 			for _, c := range files {
-				adoptedMatch := c.Name == name && c.Source == "file" && c.Adopted
-				if adoptedMatch && (p.ID != "codex" || sameMember(c.account(), c.Email, account, email)) {
-					if err := os.Remove(filepath.Join(a.device.Dir, name)); err != nil {
+				if adoptedCredentialMatches(p.ID, uploadName, cred, c) {
+					if err := os.Remove(filepath.Join(a.device.Dir, pendingFile)); err != nil {
 						a.fail(s, "operator-review", "CPA adopted the account but removing local recovery credentials failed", err)
 					} else {
 						a.state(s, "complete")
@@ -135,12 +148,71 @@ func (a *app) commitCredential(ctx context.Context, s *flow, provider, account, 
 	}
 }
 
-// commitWithAdopt acquires a.adopt only after upstream token exchange succeeded,
-// preventing unapproved requests from holding the global adoption lock.
-func (a *app) commitWithAdopt(ctx context.Context, s *flow, provider, account, email string, payload any) {
-	a.adopt.Lock()
+func sameDirectory(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	ia, errA := os.Stat(a)
+	ib, errB := os.Stat(b)
+	if errA == nil && errB == nil {
+		return os.SameFile(ia, ib)
+	}
+	return filepath.Clean(a) == filepath.Clean(b)
+}
+
+func adoptedCredentialMatches(provider, uploadName string, cred enrolledCredential, c enrollmentCredential) bool {
+	if c.Name != uploadName || c.Source != "file" || !c.Adopted || !c.matchesProvider(provider) {
+		return false
+	}
+	if provider == "codex" {
+		return sameMember(c.account(), c.Email, cred.Account, cred.MatchEmail)
+	}
+	noteTag := extractEnrollmentTag(c.Note)
+	if cred.Tag != "" && noteTag != "" && noteTag != cred.Tag {
+		return false
+	}
+	tagMatch := cred.Tag != "" && noteTag == cred.Tag
+	switch provider {
+	case "claude":
+		if cred.Account != "" && c.AccountUUID != "" && c.AccountUUID != cred.Account {
+			return false
+		}
+		if cred.MatchEmail != "" && strings.TrimSpace(c.Email) != "" && !strings.EqualFold(strings.TrimSpace(c.Email), strings.TrimSpace(cred.MatchEmail)) {
+			return false
+		}
+		emailMatch := cred.MatchEmail != "" && strings.EqualFold(strings.TrimSpace(c.Email), strings.TrimSpace(cred.MatchEmail))
+		uuidMatch := cred.Account != "" && c.AccountUUID == cred.Account
+		return tagMatch || emailMatch || uuidMatch
+	case "kimi":
+		if cred.Account != "" && c.Account != "" && c.Account != cred.Account {
+			return false
+		}
+		return tagMatch || (strings.HasPrefix(cred.Account, "kimi-sub-") && c.Account == cred.Account)
+	case "devin":
+		if cred.Account != "" && c.UserID != "" && c.UserID != cred.Account {
+			return false
+		}
+		if cred.MatchEmail != "" && strings.TrimSpace(c.UserName) != "" && !strings.EqualFold(strings.TrimSpace(c.UserName), strings.TrimSpace(cred.MatchEmail)) {
+			return false
+		}
+		userMatch := cred.Account != "" && c.UserID == cred.Account
+		nameMatch := cred.MatchEmail != "" && strings.EqualFold(strings.TrimSpace(c.UserName), strings.TrimSpace(cred.MatchEmail))
+		return tagMatch || userMatch || nameMatch
+	default:
+		return tagMatch
+	}
+}
+
+// commitWithAdopt shares the caller's single 90s admission deadline across
+// lock acquisition, persistence, upload, and adoption so total lifetime stays
+// strictly within the 105s native quiesce budget.
+func (a *app) commitWithAdopt(ctx context.Context, s *flow, cred enrolledCredential) {
+	if !a.adopt.LockContext(ctx) {
+		a.fail(s, "operator-review", "Waiting to save credential failed", ctx.Err())
+		return
+	}
 	defer a.adopt.Unlock()
-	a.commitCredential(ctx, s, provider, account, email, payload)
+	a.commitCredential(ctx, s, cred)
 }
 
 // save is used by direct callers/tests that already hold a.adopt.
@@ -152,7 +224,13 @@ func (a *app) save(s *flow, code, verifier string) {
 	if !ok {
 		return
 	}
-	a.commitCredential(ctx, s, "codex", t.Account, t.Email, t)
+	a.commitCredential(ctx, s, enrolledCredential{
+		Provider:    "codex",
+		Account:     t.Account,
+		MatchEmail:  t.Email,
+		NotifyEmail: t.Email,
+		Payload:     t,
+	})
 }
 
 func (a *app) fetchCodexToken(ctx context.Context, s *flow, code, verifier string) (*nativeToken, bool) {
@@ -174,16 +252,21 @@ func (a *app) fetchCodexToken(ctx context.Context, s *flow, code, verifier strin
 	return &t, true
 }
 
-func (a *app) exchangeCodex(ctx context.Context, s *flow, code, verifier string, releaseSlot func()) {
+func (a *app) exchangeCodex(ctx context.Context, s *flow, code, verifier string) {
 	t, ok := a.fetchCodexToken(ctx, s, code, verifier)
-	releaseSlot()
 	if !ok {
 		return
 	}
-	a.commitWithAdopt(ctx, s, "codex", t.Account, t.Email, t)
+	a.commitWithAdopt(ctx, s, enrolledCredential{
+		Provider:    "codex",
+		Account:     t.Account,
+		MatchEmail:  t.Email,
+		NotifyEmail: t.Email,
+		Payload:     t,
+	})
 }
 
-func (a *app) exchangeClaude(ctx context.Context, s *flow, code, state, verifier string, releaseSlot func()) {
+func (a *app) exchangeClaude(ctx context.Context, s *flow, code, state, verifier string) {
 	reqBody, _ := json.Marshal(struct {
 		GrantType    string `json:"grant_type"`
 		Code         string `json:"code"`
@@ -216,19 +299,16 @@ func (a *app) exchangeClaude(ctx context.Context, s *flow, code, state, verifier
 			Name string `json:"name"`
 		} `json:"organization"`
 	}
-	status, err := a.device.doRequest(ctx, "POST", claudeTokenURL, "application/json", headers, reqBody, &resp)
+	status, _, err := a.device.doRequest(ctx, "POST", claudeTokenURL, "application/json", headers, reqBody, &resp)
 	if err != nil {
-		releaseSlot()
 		a.fail(s, "error", "Token exchange failed", err)
 		return
 	}
 	if status != 200 {
-		releaseSlot()
 		a.fail(s, "error", "Token exchange failed", httpFailure(status))
 		return
 	}
 	if resp.AccessToken == "" || resp.RefreshToken == "" || resp.ExpiresIn <= 0 || resp.ExpiresIn > 31536000 {
-		releaseSlot()
 		a.fail(s, "error", "Token exchange failed", diagnostic("response is missing valid Claude token fields"))
 		return
 	}
@@ -253,7 +333,7 @@ func (a *app) exchangeClaude(ctx context.Context, s *flow, code, state, verifier
 			"Authorization": "Bearer " + resp.AccessToken,
 			"Cache-Control": "no-cache",
 		}
-		if pStatus, pErr := a.device.doRequest(ctx, "GET", claudeProfileURL, "", pHeaders, nil, &profile); pErr == nil && pStatus == 200 {
+		if pStatus, _, pErr := a.device.doRequest(ctx, "GET", claudeProfileURL, "", pHeaders, nil, &profile); pErr == nil && pStatus == 200 {
 			if v := strings.TrimSpace(profile.Account.Email); v != "" {
 				email = v
 			}
@@ -268,11 +348,11 @@ func (a *app) exchangeClaude(ctx context.Context, s *flow, code, state, verifier
 			}
 		}
 	}
-	releaseSlot()
-	if email == "" && accountUUID == "" {
-		a.fail(s, "error", "Token exchange failed", diagnostic("response is missing Claude account identity"))
+	if accountUUID == "" {
+		a.fail(s, "operator-review", "Verifying Claude account identity failed", diagnostic("response is missing a stable Claude account UUID; duplicate checking is unsafe"))
 		return
 	}
+	tag := enrollmentTag("claude", accountUUID)
 	now := time.Now().UTC()
 	tok := claudeToken{
 		AccessToken:      resp.AccessToken,
@@ -283,13 +363,21 @@ func (a *app) exchangeClaude(ctx context.Context, s *flow, code, state, verifier
 		OrganizationUUID: orgUUID,
 		OrganizationName: orgName,
 		DeviceIDs:        []string{nonce()},
+		Note:             tag,
 		Type:             "claude",
 		Expired:          now.Add(time.Duration(resp.ExpiresIn) * time.Second).Format(time.RFC3339),
 	}
-	a.commitWithAdopt(ctx, s, "claude", accountUUID, email, &tok)
+	a.commitWithAdopt(ctx, s, enrolledCredential{
+		Provider:    "claude",
+		Account:     accountUUID,
+		MatchEmail:  email,
+		NotifyEmail: email,
+		Tag:         tag,
+		Payload:     &tok,
+	})
 }
 
-func kimiAccountID(accessToken, refreshToken string) string {
+func kimiAccountID(accessToken string) string {
 	if parts := strings.Split(accessToken, "."); len(parts) == 3 {
 		if raw, err := base64.RawURLEncoding.DecodeString(parts[1]); err == nil {
 			var claims struct {
@@ -306,15 +394,16 @@ func kimiAccountID(accessToken, refreshToken string) string {
 			}
 		}
 	}
-	sum := sha256.Sum256([]byte(refreshToken))
-	return "kimi-tok-" + hex.EncodeToString(sum[:16])
+	return ""
 }
 
 type kimiPollResult struct {
-	Pending  bool
-	SlowDown bool
-	Expired  bool
-	Token    *kimiToken
+	Pending    bool
+	SlowDown   bool
+	RetryAfter int
+	Expired    bool
+	Denied     bool
+	Token      *kimiToken
 }
 
 func (d *Device) pollKimiOnce(ctx context.Context, deviceCode, deviceID string) (kimiPollResult, error) {
@@ -335,21 +424,24 @@ func (d *Device) pollKimiOnce(ctx context.Context, deviceCode, deviceID string) 
 		Scope        string `json:"scope"`
 		Error        string `json:"error"`
 	}
-	status, err := d.doRequest(ctx, "POST", kimiTokenURL, "application/x-www-form-urlencoded", headers, []byte(form.Encode()), &resp)
+	status, hdr, err := d.doRequest(ctx, "POST", kimiTokenURL, "application/x-www-form-urlencoded", headers, []byte(form.Encode()), &resp)
 	if err != nil {
 		return kimiPollResult{}, err
 	}
+	retryAfter := parseRetryAfter(hdr, time.Now())
 	// Kimi can return OAuth error strings (e.g. authorization_pending) with HTTP 200 or 400.
 	switch resp.Error {
 	case "authorization_pending":
-		return kimiPollResult{Pending: true}, nil
+		return kimiPollResult{Pending: true, RetryAfter: retryAfter}, nil
 	case "slow_down":
-		return kimiPollResult{Pending: true, SlowDown: true}, nil
-	case "expired_token", "access_denied":
+		return kimiPollResult{Pending: true, SlowDown: true, RetryAfter: retryAfter}, nil
+	case "expired_token":
 		return kimiPollResult{Expired: true}, nil
+	case "access_denied":
+		return kimiPollResult{Denied: true}, nil
 	}
 	if status == 429 {
-		return kimiPollResult{Pending: true, SlowDown: true}, nil
+		return kimiPollResult{Pending: true, SlowDown: true, RetryAfter: retryAfter}, nil
 	}
 	if status == 200 {
 		if resp.AccessToken == "" || resp.RefreshToken == "" {
@@ -363,13 +455,18 @@ func (d *Device) pollKimiOnce(ctx context.Context, deviceCode, deviceID string) 
 		if resp.ExpiresIn > 0 && resp.ExpiresIn <= 31536000 {
 			expired = time.Now().UTC().Add(time.Duration(resp.ExpiresIn) * time.Second).Format(time.RFC3339)
 		}
+		acctID := kimiAccountID(resp.AccessToken)
+		if acctID == "" {
+			return kimiPollResult{}, diagnostic("Kimi token did not include a verifiable account identifier; duplicate checking is unsafe")
+		}
 		return kimiPollResult{Token: &kimiToken{
 			AccessToken:  resp.AccessToken,
 			RefreshToken: resp.RefreshToken,
 			TokenType:    tokType,
 			Scope:        resp.Scope,
-			AccountID:    kimiAccountID(resp.AccessToken, resp.RefreshToken),
+			AccountID:    acctID,
 			DeviceID:     deviceID,
+			Note:         enrollmentTag("kimi", acctID),
 			Expired:      expired,
 			Type:         "kimi",
 			Domain:       "kimi.com",
@@ -379,7 +476,7 @@ func (d *Device) pollKimiOnce(ctx context.Context, deviceCode, deviceID string) 
 	return kimiPollResult{}, httpFailure(status)
 }
 
-func (a *app) exchangeDevin(ctx context.Context, s *flow, code, verifier string, releaseSlot func()) {
+func (a *app) exchangeDevin(ctx context.Context, s *flow, code, verifier string) {
 	reqBody, _ := json.Marshal(map[string]string{
 		"code":          strings.TrimSpace(code),
 		"code_verifier": strings.TrimSpace(verifier),
@@ -387,20 +484,17 @@ func (a *app) exchangeDevin(ctx context.Context, s *flow, code, verifier string,
 	var resp struct {
 		Token string `json:"token"`
 	}
-	status, err := a.device.doRequest(ctx, "POST", devinTokenURL, "application/json", nil, reqBody, &resp)
+	status, _, err := a.device.doRequest(ctx, "POST", devinTokenURL, "application/json", nil, reqBody, &resp)
 	if err != nil {
-		releaseSlot()
 		a.fail(s, "error", "Token exchange failed", err)
 		return
 	}
 	if status != 200 {
-		releaseSlot()
 		a.fail(s, "error", "Token exchange failed", httpFailure(status))
 		return
 	}
 	rawToken := strings.TrimSpace(resp.Token)
 	if rawToken == "" {
-		releaseSlot()
 		a.fail(s, "error", "Token exchange failed", diagnostic("response is missing Devin session token"))
 		return
 	}
@@ -414,20 +508,33 @@ func (a *app) exchangeDevin(ctx context.Context, s *flow, code, verifier string,
 		OrgID    string `json:"org_id"`
 	}
 	pHeaders := map[string]string{"Authorization": "Bearer " + sessionToken}
-	if pStatus, pErr := a.device.doRequest(ctx, "GET", devinSelfURL, "", pHeaders, nil, &self); pErr != nil || pStatus != 200 {
-		// Profile enrichment is best-effort, matching CPA's Devin auth record.
+	if pStatus, _, pErr := a.device.doRequest(ctx, "GET", devinSelfURL, "", pHeaders, nil, &self); pErr != nil || pStatus != 200 {
 		self.UserName, self.UserID, self.OrgID = "", "", ""
 	}
-	releaseSlot()
+	userID := strings.TrimSpace(self.UserID)
+	userName := strings.TrimSpace(self.UserName)
+	if userID == "" {
+		a.fail(s, "operator-review", "Verifying Devin account identity failed", diagnostic("Devin profile lookup did not return a stable user ID; duplicate checking is unsafe"))
+		return
+	}
+	tag := enrollmentTag("devin", userID)
 	tok := devinToken{
 		Type:         "devin",
 		APIKey:       sessionToken,
 		SessionToken: sessionToken,
-		UserName:     strings.TrimSpace(self.UserName),
-		UserID:       strings.TrimSpace(self.UserID),
+		UserName:     userName,
+		UserID:       userID,
 		OrgID:        strings.TrimSpace(self.OrgID),
+		Note:         tag,
 		BaseURL:      devinServerBaseURL,
 		AuthKind:     "oauth",
 	}
-	a.commitWithAdopt(ctx, s, "devin", tok.UserID, tok.UserName, &tok)
+	a.commitWithAdopt(ctx, s, enrolledCredential{
+		Provider:    "devin",
+		Account:     userID,
+		MatchEmail:  userName,
+		NotifyEmail: "",
+		Tag:         tag,
+		Payload:     &tok,
+	})
 }

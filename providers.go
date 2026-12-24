@@ -5,7 +5,10 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"net"
+	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -209,4 +212,112 @@ func validKimiVerificationURL(raw string) bool {
 	}
 	host := strings.ToLower(u.Hostname())
 	return host == "auth.kimi.com" || host == "kimi.com" || host == "www.kimi.com"
+}
+
+func displayOriginPath(raw, fallback string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return fallback
+	}
+	if u.Path == "" || u.Path == "/" {
+		return u.Scheme + "://" + u.Host
+	}
+	return u.Scheme + "://" + u.Host + u.Path
+}
+
+func validateHostPort(host string, forbidPort int) error {
+	if host == "" || strings.HasSuffix(host, ":") {
+		return diagnostic("invalid host or port")
+	}
+	hostname := host
+	portStr := ""
+	if h, p, err := net.SplitHostPort(host); err == nil {
+		hostname, portStr = h, p
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 1 || n > 65535 || strconv.Itoa(n) != p || (forbidPort > 0 && n == forbidPort) {
+			return diagnostic("invalid or noncanonical port")
+		}
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		hostname = host[1 : len(host)-1]
+	} else if strings.Contains(host, ":") {
+		return diagnostic("invalid host or port")
+	}
+	if hostname == "" {
+		return diagnostic("empty hostname")
+	}
+	if addr, err := netip.ParseAddr(hostname); err == nil {
+		if addr.Zone() != "" || addr.String() != hostname {
+			return diagnostic("noncanonical IP address")
+		}
+		if addr.Is6() && portStr == "" && (!strings.HasPrefix(host, "[") || !strings.HasSuffix(host, "]")) {
+			return diagnostic("invalid IPv6 host")
+		}
+	} else {
+		// Reject shorthand/numeric IPv4 forms (e.g. 127.1, 0177.0.0.1, 2130706433)
+		// that browsers canonicalize differently from Go's url.Parse.
+		trimmed := strings.TrimSuffix(hostname, ".")
+		lastLabel := trimmed
+		if dot := strings.LastIndexByte(trimmed, '.'); dot >= 0 {
+			lastLabel = trimmed[dot+1:]
+		}
+		if isNumericLabel(lastLabel) {
+			return diagnostic("noncanonical numeric IP host")
+		}
+	}
+	return nil
+}
+
+func isNumericLabel(s string) bool {
+	if s == "" {
+		return false
+	}
+	if strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X") {
+		if len(s) == 2 {
+			return false
+		}
+		for i := 2; i < len(s); i++ {
+			c := s[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				return false
+			}
+		}
+		return true
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func validatePublicOrigin(raw string) error {
+	if strings.ContainsAny(raw, "?#") {
+		return diagnostic("public_origin must be an exact HTTPS origin without trailing slash")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.String() != raw {
+		return diagnostic("public_origin must be an exact HTTPS origin without trailing slash")
+	}
+	if strings.ToLower(u.Host) != u.Host {
+		return diagnostic("public_origin must be a canonical lowercase HTTPS origin without default port")
+	}
+	if validateHostPort(u.Host, 443) != nil {
+		return diagnostic("public_origin must have a valid canonical hostname and port")
+	}
+	return nil
+}
+
+func validateCPAURL(raw string) error {
+	if strings.ContainsAny(raw, "?#") {
+		return diagnostic("cpa_url must be a private management origin")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+		return diagnostic("cpa_url must be a private management origin")
+	}
+	if validateHostPort(u.Host, 0) != nil {
+		return diagnostic("cpa_url must have a valid hostname and port")
+	}
+	return nil
 }

@@ -15,7 +15,7 @@ func TestPendingRetentionAndOwnership(t *testing.T) {
 	now := time.Now()
 	owner := pendingOwner(nonce())
 	other := pendingOwner(nonce())
-	names := []string{"codex-device-" + owner + "-" + nonce() + ".json", "codex-device-" + other + "-" + nonce() + ".json", "codex-device-" + nonce() + ".json", "codex-device-" + nonce() + ".json", "unrelated.json"}
+	names := []string{"codex-device-" + owner + "-" + nonce() + ".pending", "codex-device-" + other + "-" + nonce() + ".pending", "codex-device-" + nonce() + ".pending", "codex-device-" + nonce() + ".pending", "unrelated.json", "codex-device-" + nonce() + ".json"}
 	for _, n := range names {
 		if err := os.WriteFile(filepath.Join(d.Dir, n), []byte("{}"), 0600); err != nil {
 			t.Fatal(err)
@@ -23,6 +23,7 @@ func TestPendingRetentionAndOwnership(t *testing.T) {
 	}
 	old := now.Add(-pendingTTL - time.Second)
 	os.Chtimes(filepath.Join(d.Dir, names[2]), old, old)
+	os.Chtimes(filepath.Join(d.Dir, names[5]), old, old) // legacy .json must never be auto-deleted
 	if err := d.cleanupPending(now, owner); err != nil {
 		t.Fatal(err)
 	}
@@ -35,12 +36,12 @@ func TestPendingRetentionAndOwnership(t *testing.T) {
 			t.Fatalf("wrong retention %s: %v", n, err)
 		}
 	}
-	if pendingName("../"+names[0]) || pendingName("codex-device-../../x.json") {
-		t.Fatal("traversal")
+	if pendingName("../"+names[0]) || pendingName("codex-device-../../x.pending") || pendingName(names[5]) {
+		t.Fatal("traversal or legacy json accepted")
 	}
 	target := filepath.Join(t.TempDir(), "target")
 	os.WriteFile(target, []byte("keep"), 0600)
-	os.Symlink(target, filepath.Join(d.Dir, "codex-device-"+nonce()+".json"))
+	os.Symlink(target, filepath.Join(d.Dir, "codex-device-"+nonce()+".pending"))
 	if d.cleanupPending(now, owner) == nil {
 		t.Fatal("accepted symlink")
 	}
@@ -51,8 +52,8 @@ func TestPendingRetentionAndOwnership(t *testing.T) {
 func TestResetOwnedPendingAfterRestart(t *testing.T) {
 	a := testApp(t)
 	cookie, s := bootstrap(t, a)
-	own := "codex-device-" + pendingOwner(cookie.Value) + "-" + nonce() + ".json"
-	other := "codex-device-" + pendingOwner(nonce()) + "-" + nonce() + ".json"
+	own := "codex-device-" + pendingOwner(cookie.Value) + "-" + nonce() + ".pending"
+	other := "codex-device-" + pendingOwner(nonce()) + "-" + nonce() + ".pending"
 	for _, n := range []string{own, other} {
 		os.WriteFile(filepath.Join(a.device.Dir, n), []byte("{}"), 0600)
 	}
